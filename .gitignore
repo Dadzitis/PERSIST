@@ -1,3 +1,4 @@
+
 # Python cache
 __pycache__/
 *.py[cod]
@@ -13,10 +14,10 @@ env/
 .DS_Store
 Thumbs.db
 
-# Generated measurement data
-data/measurements/*.csv
+# Measurement data
+*.csv
 
-# Generated exports
+# Excel exports
 *.xlsx
 
 # Local configuration and secrets
