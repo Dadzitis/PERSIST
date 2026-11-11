@@ -1,0 +1,1083 @@
+import sys
+import time
+import re
+
+from serial.tools import list_ports
+from pathlib import Path
+from datetime import datetime
+
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, Slot
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
+    QDoubleSpinBox, QLineEdit, QFileDialog, QHBoxLayout, QVBoxLayout,
+    QGridLayout, QGroupBox, QMessageBox, QTabWidget, QProgressBar,
+    QDialog, QSizePolicy, QTextEdit, QCheckBox, QInputDialog
+)
+
+from data.csv_utils import make_unique_csv_path, prepare_csv_file, format_power
+from hardware.ophir_worker import OphirWorker
+from ui.preferences import PreferencesDialog
+from ui.themes import THEMES, apply_theme
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PERSIST")
+        self.resize(1180, 820)
+        self.theme = "Dark+"
+        self.build_menu_bar()
+        self.worker = None
+        self.x, self.y = [], []
+        self.average_x, self.average_y = [], []
+        self.current_cycle_number = 0
+        self.current_cycle_total = 1
+        self.t0 = None
+        self.last_sample_name = ""
+        self.graph_traces = []
+        self.trace_color_index = 0
+        self.active_trace = None
+        self.active_average_trace = None
+        self.active_batch_run = False
+        self.active_trace_label = ""
+        self.active_trace_color_index = 0
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # Header
+        header = QHBoxLayout()
+        brand = QVBoxLayout()
+        title = QLabel("PERSIST")
+        title.setStyleSheet("font-size: 25px; font-weight: 800; letter-spacing: 2px;")
+        brand.addWidget(title)
+        header.addLayout(brand)
+        header.addStretch()
+        self.status = QLabel("Idle — ready to connect")
+        self.status.setMinimumWidth(260)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.setStyleSheet(
+            "padding: 9px 12px; border-radius: 6px; "
+            "background: #30343b; color: #e8eaed;"
+        )
+        header.addWidget(self.status)
+        root.addLayout(header)
+
+        # Main overview: live measurement/graph on the left, run controls on the right.
+        overview = QHBoxLayout()
+        overview.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(10)
+
+        cards = QHBoxLayout()
+        readout_box = QGroupBox("READING")
+        readout_layout = QVBoxLayout(readout_box)
+        self.readout = QLabel("--")
+        self.readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.readout.setStyleSheet("font-size: 40px; font-weight: 700;")
+        self.readout_unit = QLabel("W")
+        self.readout_unit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.readout_unit.setStyleSheet("color: #9aa3ad; font-size: 13px;")
+        readout_layout.addWidget(self.readout)
+        readout_layout.addWidget(self.readout_unit)
+        cards.addWidget(readout_box, 1)
+
+        stats_box = QGroupBox("CURRENT CYCLE")
+        stats = QGridLayout(stats_box)
+        self.avg = QLabel("--")
+        self.minimum = QLabel("--")
+        self.maximum = QLabel("--")
+        self.samples = QLabel("0")
+        for row, (label, widget) in enumerate([
+            ("Mean", self.avg),
+            ("Minimum", self.minimum),
+            ("Maximum", self.maximum),
+            ("Samples", self.samples),
+        ]):
+            stats.addWidget(QLabel(label), row, 0)
+            stats.addWidget(widget, row, 1)
+        cards.addWidget(stats_box, 2)
+        left.addLayout(cards)
+
+        graph_box = QGroupBox("MEASUREMENT TRACE")
+        graph_layout = QVBoxLayout(graph_box)
+
+        # Compact graph toolbar: recover the view after mouse-wheel zooming,
+        # fit all recorded data, and optionally keep the newest data in view.
+        graph_toolbar = QHBoxLayout()
+        graph_toolbar.setContentsMargins(0, 0, 0, 2)
+        graph_toolbar.setSpacing(6)
+        graph_toolbar.addWidget(QLabel("Graph:"))
+        self.fit_graph_button = QPushButton("Fit all")
+        self.reset_graph_button = QPushButton("Reset view")
+        self.zoom_out_button = QPushButton("−")
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_out_button.setToolTip("Zoom out")
+        self.zoom_in_button.setToolTip("Zoom in")
+        self.zoom_out_button.setFixedWidth(34)
+        self.zoom_in_button.setFixedWidth(34)
+        self.follow_live = QCheckBox("Follow live")
+        self.follow_live.setChecked(True)
+        self.box_zoom_button = QPushButton("Box zoom")
+        self.box_zoom_button.setCheckable(True)
+        self.box_zoom_button.setToolTip(
+            "Drag a rectangle on the graph to zoom into that region"
+        )
+        self.cursor_enabled = QCheckBox("Cursor")
+        self.cursor_enabled.setToolTip(
+            "Show exact time and power coordinates when hovering over the graph"
+        )
+        self.cursor_readout = QLabel("t: —    P: —")
+        self.cursor_readout.setMinimumWidth(150)
+        graph_toolbar.addWidget(self.fit_graph_button)
+        graph_toolbar.addWidget(self.reset_graph_button)
+        graph_toolbar.addWidget(self.zoom_out_button)
+        graph_toolbar.addWidget(self.zoom_in_button)
+        graph_toolbar.addWidget(self.box_zoom_button)
+        graph_toolbar.addWidget(self.cursor_enabled)
+        graph_toolbar.addWidget(self.cursor_readout)
+        graph_toolbar.addStretch()
+        graph_toolbar.addWidget(self.follow_live)
+        graph_layout.addLayout(graph_toolbar)
+
+        self.graph = pg.PlotWidget()
+        self.graph.setBackground("#171a20")
+        self.graph.showGrid(x=True, y=True, alpha=0.25)
+        self.update_axis_labels("W")
+        self.graph.getPlotItem().getAxis("left").setStyle(tickTextOffset=9)
+        self.graph.getPlotItem().getAxis("bottom").setStyle(tickTextOffset=9)
+        self.graph.getPlotItem().layout.setContentsMargins(18, 10, 18, 14)
+        self.curve = self.graph.plot(
+            pen=pg.mkPen("#55c7a5", width=2), name="Current cycle"
+        )
+        self.average_curve_plot = self.graph.plot(
+            pen=pg.mkPen("#e0a44f", width=2), name="Batch average"
+        )
+        self.graph_legend = self.graph.addLegend()
+        self.current_sample_name = "Current measurement"
+        self.current_power_unit = "W"
+
+        # Non-movable crosshair used by the optional graph cursor.
+        self.cursor_v_line = pg.InfiniteLine(
+            angle=90, movable=False, pen=pg.mkPen("#d8dee9", width=1, style=Qt.PenStyle.DashLine)
+        )
+        self.cursor_h_line = pg.InfiniteLine(
+            angle=0, movable=False, pen=pg.mkPen("#d8dee9", width=1, style=Qt.PenStyle.DashLine)
+        )
+        self.graph.addItem(self.cursor_v_line, ignoreBounds=True)
+        self.graph.addItem(self.cursor_h_line, ignoreBounds=True)
+        self.cursor_v_line.hide()
+        self.cursor_h_line.hide()
+
+        graph_layout.addWidget(self.graph, 1)
+        self.fit_graph_button.clicked.connect(self.fit_graph_to_data)
+        self.reset_graph_button.clicked.connect(self.reset_graph_view)
+        self.zoom_in_button.clicked.connect(lambda: self.zoom_graph(0.8))
+        self.zoom_out_button.clicked.connect(lambda: self.zoom_graph(1.25))
+        self.follow_live.toggled.connect(self.on_follow_live_changed)
+        self.box_zoom_button.toggled.connect(self.set_box_zoom_enabled)
+        self.cursor_enabled.toggled.connect(self.set_graph_cursor_enabled)
+        self.graph.scene().sigMouseMoved.connect(self.update_graph_cursor)
+        left.addWidget(graph_box, 1)
+        overview.addLayout(left, 4)
+
+        side = QVBoxLayout()
+        run_box = QGroupBox("EXPERIMENT CONTROL")
+        run_layout = QVBoxLayout(run_box)
+        self.run_mode_summary = QLabel("Timed acquisition")
+        self.run_mode_summary.setStyleSheet("font-weight: 600;")
+        self.cycle_progress_label = QLabel("Waiting to start")
+        self.cycle_progress = QProgressBar()
+        self.cycle_progress.setRange(0, 100)
+        self.cycle_progress.setValue(0)
+        self.cycle_progress.setFormat("%p%")
+        run_layout.addWidget(QLabel("Acquisition"))
+        run_layout.addWidget(self.run_mode_summary)
+        run_layout.addSpacing(8)
+        run_layout.addWidget(QLabel("Batch progress"))
+        run_layout.addWidget(self.cycle_progress_label)
+        run_layout.addWidget(self.cycle_progress)
+        run_layout.addSpacing(12)
+
+        self.start_button = QPushButton("Start experiment")
+        self.start_button.setMinimumHeight(42)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setMinimumHeight(38)
+        self.clear_button = QPushButton("Clear graph")
+        self.stop_button.setEnabled(False)
+        self.start_button.clicked.connect(self.start)
+        self.stop_button.clicked.connect(self.stop)
+        self.clear_button.clicked.connect(self.clear)
+        run_layout.addWidget(self.start_button)
+        run_layout.addWidget(self.stop_button)
+        run_layout.addWidget(self.clear_button)
+        run_layout.addStretch()
+        side.addWidget(run_box, 2)
+
+        hardware_box = QGroupBox("CONNECTED HARDWARE")
+        hardware_layout = QVBoxLayout(hardware_box)
+        self.ophir_status = QLabel("Ophir Centauri: Not checked")
+        self.arduino_status = QLabel("Rotation controller: COM3 · connects on Start")
+        self.controller_status = QLabel("Irradiation controller: Not integrated")
+        for item in (self.ophir_status, self.arduino_status, self.controller_status):
+            item.setWordWrap(True)
+            item.setStyleSheet("padding: 4px 0;")
+            hardware_layout.addWidget(item)
+        side.addWidget(hardware_box, 1)
+        side.addStretch()
+        overview.addLayout(side, 1)
+        root.addLayout(overview, 1)
+
+        # Settings are kept out of the live overview.
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumHeight(205)
+        self.tabs.setMaximumHeight(270)
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        root.addWidget(self.tabs, 0)
+
+        acquisition_tab = QWidget()
+        acquisition_grid = QGridLayout(acquisition_tab)
+        self.mode = QComboBox()
+        self.mode.addItems(["Timed", "Continuous"])
+        self.duration = QDoubleSpinBox()
+        self.duration.setRange(0.1, 86400)
+        self.duration.setValue(60)
+        self.duration.setSuffix(" s")
+        self.irradiation_duration = QDoubleSpinBox()
+        self.irradiation_duration.setRange(0.1, 86400)
+        self.irradiation_duration.setValue(5.0)
+        self.irradiation_duration.setSuffix(" s")
+        self.irradiation_duration.setToolTip(
+            "Time spent facing the source before rotating to the detector. "
+            "The VBE project used 5 seconds as its default."
+        )
+        self.rotation_port = QComboBox()
+        self.rotation_port.setEditable(True)
+        self.rotation_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.rotation_port.setToolTip(
+            "Select the Arduino rotation-controller port (9600 baud, 8-N-1), "
+            "or type a COM port manually."
+        )
+        self.refresh_rotation_ports_button = QPushButton("Refresh")
+        self.refresh_rotation_ports_button.setToolTip(
+            "Rescan Windows for connected serial/COM ports."
+        )
+        self.refresh_rotation_ports_button.clicked.connect(
+            self.refresh_rotation_ports
+        )
+        rotation_port_row = QHBoxLayout()
+        rotation_port_row.setContentsMargins(0, 0, 0, 0)
+        rotation_port_row.addWidget(self.rotation_port, 1)
+        rotation_port_row.addWidget(self.refresh_rotation_ports_button)
+        self.batch_enabled = QComboBox()
+        self.batch_enabled.addItems(["Single measurement", "Batch"])
+        self.cycle_count = QDoubleSpinBox()
+        self.cycle_count.setDecimals(0)
+        self.cycle_count.setRange(1, 10000)
+        self.cycle_count.setValue(10)
+        self.average_step = QDoubleSpinBox()
+        self.average_step.setRange(0.1, 100)
+        self.average_step.setValue(1.0)
+        self.average_step.setSuffix(" ms")
+
+        acquisition_grid.addWidget(QLabel("Acquisition mode"), 0, 0)
+        acquisition_grid.addWidget(self.mode, 0, 1)
+        acquisition_grid.addWidget(QLabel("Measurement duration"), 0, 2)
+        acquisition_grid.addWidget(self.duration, 0, 3)
+        acquisition_grid.addWidget(QLabel("Irradiation duration"), 1, 0)
+        acquisition_grid.addWidget(self.irradiation_duration, 1, 1)
+        acquisition_grid.addWidget(QLabel("Rotation COM port"), 1, 2)
+        rotation_port_widget = QWidget()
+        rotation_port_widget.setLayout(rotation_port_row)
+        acquisition_grid.addWidget(rotation_port_widget, 1, 3)
+        acquisition_grid.addWidget(QLabel("Run type"), 2, 0)
+        acquisition_grid.addWidget(self.batch_enabled, 2, 1)
+        acquisition_grid.addWidget(QLabel("Number of cycles"), 2, 2)
+        acquisition_grid.addWidget(self.cycle_count, 2, 3)
+        acquisition_grid.addWidget(QLabel("Average time step"), 3, 0)
+        acquisition_grid.addWidget(self.average_step, 3, 1)
+        acquisition_note = QLabel(
+            "Each cycle rotates to the source (A,0), waits for irradiation, "
+            "rotates to the detector (A,1), then acquires. Continuous mode performs "
+            "one irradiation followed by continuous acquisition. COM3 uses 9600 baud; "
+            "the current Arduino firmware does not send motion acknowledgements."
+        )
+        acquisition_note.setWordWrap(True)
+        acquisition_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
+        acquisition_grid.addWidget(acquisition_note, 4, 0, 1, 4)
+        self.tabs.addTab(acquisition_tab, "Acquisition")
+        self.refresh_rotation_ports()
+
+        sensor_tab = QWidget()
+        sensor_grid = QGridLayout(sensor_tab)
+        self.filter_setting = QComboBox()
+        self.filter_setting.addItems(["OUT", "IN"])
+        self.filter_setting.setCurrentText("OUT")
+        self.wavelength_setting = QComboBox()
+        self.wavelength_setting.addItem("Use current sensor setting")
+        sensor_grid.addWidget(QLabel("Photodiode filter"), 0, 0)
+        sensor_grid.addWidget(self.filter_setting, 0, 1)
+        sensor_grid.addWidget(QLabel("Wavelength correction"), 1, 0)
+        sensor_grid.addWidget(self.wavelength_setting, 1, 1)
+        filter_note = QLabel(
+            "The physical sensor filter must match this software setting. "
+            "Normal use: filter OUT."
+        )
+        filter_note.setWordWrap(True)
+        filter_note.setStyleSheet("color: #d6ad60; font-size: 10px;")
+        sensor_grid.addWidget(filter_note, 2, 0, 1, 3)
+        wavelength_note = QLabel(
+            "Wavelength options are read from the Centauri. The selected value "
+            "is applied before acquisition starts."
+        )
+        wavelength_note.setWordWrap(True)
+        wavelength_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
+        sensor_grid.addWidget(wavelength_note, 3, 0, 1, 3)
+        self.tabs.addTab(sensor_tab, "Sensor")
+
+        data_tab = QWidget()
+        data_grid = QGridLayout(data_tab)
+        default_csv = Path.cwd() / (
+            "PERSIST_measurement_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv"
+        )
+        self.filename = QLineEdit(str(default_csv))
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self.browse)
+        data_grid.addWidget(QLabel("Output filename"), 0, 0)
+        data_grid.addWidget(self.filename, 0, 1)
+        data_grid.addWidget(browse, 0, 2)
+        data_note = QLabel(
+            "Measurements are saved as CSV. Batch runs create a dedicated folder "
+            "containing individual cycle files and an updated average file. "
+            "Existing files are not overwritten."
+        )
+        data_note.setWordWrap(True)
+        data_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
+        data_grid.addWidget(data_note, 1, 0, 1, 3)
+        self.tabs.addTab(data_tab, "Data")
+
+        display_tab = QWidget()
+        display_grid = QGridLayout(display_tab)
+        self.window = QDoubleSpinBox()
+        self.window.setRange(1, 86400)
+        self.window.setValue(60)
+        self.window.setSuffix(" s")
+        display_grid.addWidget(QLabel("Visible graph window"), 0, 0)
+        display_grid.addWidget(self.window, 0, 1)
+        display_note = QLabel(
+            "This controls the visible time range of the live graph; it does not "
+            "change the duration of data saved to disk."
+        )
+        display_note.setWordWrap(True)
+        display_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
+        display_grid.addWidget(display_note, 1, 0, 1, 3)
+        self.tabs.addTab(display_tab, "Display")
+
+        # Debug console is a separate panel below the configuration tabs.
+        # It is enabled from Preferences and is not part of the tab bar.
+        self.debug_console_panel = QWidget()
+        debug_layout = QVBoxLayout(self.debug_console_panel)
+        debug_layout.setContentsMargins(8, 8, 8, 8)
+        debug_layout.setSpacing(6)
+
+        console_top = QHBoxLayout()
+        console_top.addWidget(QLabel("Target device"))
+        self.console_target = QComboBox()
+        self.console_target.addItems(["Rotation Controller", "X-ray Controller"])
+        self.console_target.setMinimumWidth(170)
+        console_top.addWidget(self.console_target)
+        console_top.addStretch()
+        self.console_clear_button = QPushButton("Clear console")
+        self.console_clear_button.clicked.connect(self.clear_console)
+        console_top.addWidget(self.console_clear_button)
+        debug_layout.addLayout(console_top)
+
+        self.console_output = QTextEdit()
+        self.console_output.setReadOnly(True)
+        self.console_output.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.console_output.setPlaceholderText("Device messages and command history will appear here.")
+        # Let the transcript consume only the space above the command row.
+        # A hard minimum here can force the command input below the visible tab
+        # when the application window is shortened.
+        self.console_output.setMinimumHeight(45)
+        self.console_output.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self.console_output.setStyleSheet(
+            "QTextEdit { background: #101820; color: #d7e0e8; "
+            "font-family: Consolas, 'Courier New', monospace; font-size: 10pt; }"
+        )
+        debug_layout.addWidget(self.console_output, 1)
+
+        command_row = QHBoxLayout()
+        self.console_prompt = QLabel("rotation>")
+        self.console_prompt.setStyleSheet("font-family: Consolas, monospace; font-weight: 600;")
+        self.console_command = QLineEdit()
+        self.console_command.setPlaceholderText("Enter raw command, e.g. <A,1>")
+        self.console_command.returnPressed.connect(self.send_console_command)
+        self.console_send_button = QPushButton("Send")
+        self.console_send_button.clicked.connect(self.send_console_command)
+        command_row.addWidget(self.console_prompt)
+        command_row.addWidget(self.console_command, 1)
+        command_row.addWidget(self.console_send_button)
+        # Keep the command row at the bottom of the console panel while the
+        # transcript above it expands or contracts with the available height.
+        command_row_widget = QWidget()
+        command_row_widget.setLayout(command_row)
+        command_row_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        debug_layout.addWidget(command_row_widget, 0)
+
+        console_note = QLabel(
+            "Preview only — serial commands are not transmitted in this version."
+        )
+        console_note.setWordWrap(True)
+        console_note.setStyleSheet("color: #d6ad60; font-size: 9px;")
+        console_note.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        debug_layout.addWidget(console_note, 0)
+        root.addWidget(self.debug_console_panel, 0)
+        self.debug_console_panel.hide()
+
+        self.mode.currentTextChanged.connect(self.update_mode)
+        self.batch_enabled.currentTextChanged.connect(self.update_mode)
+        self.update_mode()
+        self.apply_theme(self.theme)
+
+    def build_menu_bar(self):
+        file_menu = self.menuBar().addMenu("&File")
+        exit_action = file_menu.addAction("Exit")
+        exit_action.triggered.connect(self.close)
+
+        settings_menu = self.menuBar().addMenu("&Settings")
+        preferences_action = settings_menu.addAction("Preferences…")
+        preferences_action.triggered.connect(self.open_preferences)
+
+        help_menu = self.menuBar().addMenu("&Help")
+        about_action = help_menu.addAction("About PERSIST")
+        about_action.triggered.connect(self.show_about)
+
+    def set_debug_console_enabled(self, enabled):
+        self.debug_console_panel.setVisible(enabled)
+
+    def clear_console(self):
+        self.console_output.clear()
+
+    def send_console_command(self):
+        command = self.console_command.text().strip()
+        if not command:
+            return
+        target = self.console_target.currentText()
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.console_output.append(
+            f'<span style="color:#8cd6a5">{timestamp} [LOCAL] {target} &gt; '
+            f'{command.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</span>'
+        )
+        self.console_output.append(
+            '<span style="color:#f0c674">[NOT SENT] Controller serial communication '
+            'is not integrated yet.</span>'
+        )
+        self.console_command.clear()
+
+    def open_preferences(self):
+        dialog = PreferencesDialog(
+            self.theme, self.debug_console_panel.isVisible(), self
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.apply_theme(dialog.selected_theme())
+            self.set_debug_console_enabled(dialog.debug_console_enabled())
+
+    def show_about(self):
+        QMessageBox.about(
+            self,
+            "About PERSIST",
+            "<b>PERSIST</b><br>"
+            "Version 0.12<br><br>"
+            "Persistent luminescence power measurement and experiment control."
+        )
+
+    def apply_theme(self, theme):
+        self.theme = theme
+        apply_theme(
+            QApplication.instance(),
+            self.graph,
+            self.curve,
+            self.average_curve_plot,
+            self.status,
+            theme
+        )
+        palette = self._trace_palette()
+        for trace in self.graph_traces:
+            color = palette[trace.get("color_index", 0) % len(palette)]
+            is_batch_mean = "batch mean" in trace.get("label", "").lower()
+            style = Qt.PenStyle.DashLine if is_batch_mean else Qt.PenStyle.SolidLine
+            trace["plot"].setPen(pg.mkPen(color, width=2, style=style))
+        if self.active_trace is not None:
+            color = palette[self.active_trace_color_index % len(palette)]
+            self.active_trace.setPen(pg.mkPen(color, width=2))
+        if self.active_average_trace is not None:
+            color = palette[self.active_trace_color_index % len(palette)]
+            self.active_average_trace.setPen(
+                pg.mkPen(color, width=2, style=Qt.PenStyle.DashLine)
+            )
+        # Preserve the current measurement unit when changing themes.
+        self.update_axis_labels("W" if not self.y else format_power(self.y[-1])[1])
+
+    def refresh_rotation_ports(self):
+        """Refresh the editable port selector from currently enumerated serial ports."""
+        previous = self.rotation_port.currentText().strip()
+        ports = sorted(
+            list_ports.comports(),
+            key=lambda item: (
+                0 if (item.vid is not None and item.pid is not None) else 1,
+                item.device.casefold(),
+            ),
+        )
+        self.rotation_port.blockSignals(True)
+        self.rotation_port.clear()
+        for port in ports:
+            description = (port.description or "Serial device").strip()
+            self.rotation_port.addItem(
+                f"{port.device} — {description}", userData=port.device
+            )
+
+        # Keep an explicitly chosen port if it is still present. Otherwise,
+        # automatically select the first detected port (COM9, etc.).
+        available = [
+            self.rotation_port.itemData(i)
+            for i in range(self.rotation_port.count())
+        ]
+        if previous in available:
+            self.rotation_port.setCurrentIndex(available.index(previous))
+        elif previous.upper().split(" — ")[0] in available:
+            self.rotation_port.setCurrentIndex(
+                available.index(previous.upper().split(" — ")[0])
+            )
+        elif ports:
+            self.rotation_port.setCurrentIndex(0)
+        else:
+            self.rotation_port.setEditText(previous or "COM3")
+        self.rotation_port.blockSignals(False)
+
+        if ports:
+            self.arduino_status.setText(
+                f"Rotation controller: {len(ports)} serial port(s) found · "
+                f"selected {self.rotation_port.currentData() or self.rotation_port.currentText()}"
+            )
+        else:
+            self.arduino_status.setText(
+                "Rotation controller: No serial ports detected · connect USB and Refresh"
+            )
+
+    def browse(self):
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save CSV", self.filename.text(), "CSV files (*.csv)"
+        )
+        if name:
+            if not name.lower().endswith(".csv"):
+                name += ".csv"
+            self.filename.setText(name)
+
+    def update_mode(self):
+        timed_mode = self.mode.currentText() == "Timed"
+        batch_mode = self.batch_enabled.currentText() == "Batch"
+        self.duration.setEnabled(timed_mode)
+        self.cycle_count.setEnabled(batch_mode)
+        self.average_step.setEnabled(batch_mode and timed_mode)
+        if batch_mode and not timed_mode:
+            self.run_mode_summary.setText("Continuous batch (not supported)")
+        else:
+            mode_text = "Timed" if timed_mode else "Continuous"
+            run_text = "batch" if batch_mode else "single"
+            self.run_mode_summary.setText(f"{mode_text} · {run_text}")
+        # Batch averaging currently requires a finite cycle duration.
+        if not timed_mode and batch_mode:
+            self.batch_enabled.setCurrentText("Single measurement")
+
+    def start(self):
+        if self.worker and self.worker.isRunning():
+            return
+
+        sample_name = self.prompt_for_sample_name()
+        if sample_name is None:
+            return
+        self.last_sample_name = sample_name
+
+        displayed_filename = self.filename.text().strip()
+        previous_active_path = getattr(self, "_last_active_filename_display", None)
+        if previous_active_path and displayed_filename == previous_active_path:
+            requested = self._base_output_filename
+        else:
+            requested = displayed_filename
+            self._base_output_filename = requested
+        if not requested:
+            QMessageBox.warning(
+                self, "Output filename required",
+                "Please choose an output filename before starting."
+            )
+            self.tabs.setCurrentWidget(self.tabs.widget(2))
+            return
+
+        requested_path = Path(requested).expanduser()
+        sample_part = self.sample_filename_part(sample_name)
+        named_stem = f"{sample_part}_{requested_path.stem}"
+        requested = str(requested_path.with_name(named_stem + ".csv"))
+
+        batch_requested = self.batch_enabled.currentText() == "Batch"
+        try:
+            path = make_unique_csv_path(requested)
+            if batch_requested:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                probe = path.parent / f".persist_write_test_{int(time.time() * 1000)}.tmp"
+                with probe.open("x", encoding="utf-8") as test_file:
+                    test_file.write("test")
+                probe.unlink()
+            else:
+                prepare_csv_file(path)
+        except PermissionError as exc:
+            QMessageBox.critical(
+                self, "Cannot create output file",
+                "Windows denied access to the selected file or folder.\n\n"
+                "Close the CSV if it is open elsewhere, or choose another "
+                f"filename/folder.\n\nDetails: {exc}"
+            )
+            return
+        except FileExistsError:
+            QMessageBox.warning(
+                self, "Filename already in use",
+                "That filename was just created by another process. Please retry."
+            )
+            return
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Output file error", f"Could not prepare the output file:\n\n{exc}"
+            )
+            return
+
+        batch = batch_requested
+        output_dir = path.parent / (
+            f"{path.stem}_batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        if batch:
+            try:
+                output_dir.mkdir(parents=True, exist_ok=False)
+            except OSError as exc:
+                QMessageBox.critical(
+                    self, "Batch folder error",
+                    f"Could not create batch folder:\n{output_dir}\n\n{exc}"
+                )
+                return
+            active_path = output_dir / f"{path.stem}_1.csv"
+        else:
+            active_path = path
+
+        self.filename.setText(str(active_path))
+        self._last_active_filename_display = str(active_path)
+        # Keep completed traces on screen. Only reset the buffers for this run.
+        self.x.clear()
+        self.y.clear()
+        self.average_x.clear()
+        self.average_y.clear()
+        self.begin_graph_run(sample_name, batch_requested)
+        self.cycle_progress.setValue(0)
+        self.cycle_progress_label.setText("Connecting…")
+        self.t0 = time.monotonic()
+
+        selected_mode = self.mode.currentText()
+        selected_rotation_port = self.rotation_port.currentData()
+        visible_rotation_port = self.rotation_port.currentText().strip()
+        if (not selected_rotation_port
+                or not visible_rotation_port.startswith(str(selected_rotation_port))):
+            selected_rotation_port = visible_rotation_port.split(" — ", 1)[0].strip()
+        self.worker = OphirWorker(
+            str(active_path),
+            selected_mode,
+            self.duration.value(),
+            0.0,                         # Threshold mode removed from the UI.
+            "Above",
+            self.filter_setting.currentText(),
+            self.wavelength_setting.currentText(),
+            batch_enabled=batch,
+            cycle_count=int(self.cycle_count.value()),
+            average_step_ms=self.average_step.value(),
+            output_directory=output_dir if batch else path.parent,
+            base_name=path.stem,
+            rotation_port=selected_rotation_port,
+            irradiation_duration=self.irradiation_duration.value()
+        )
+        self.worker.sample.connect(self.on_sample)
+        self.worker.cycle_started.connect(self.on_cycle_started)
+        self.worker.wavelength_options.connect(self.update_wavelength_options)
+        self.worker.average_curve.connect(self.update_average_curve)
+        self.worker.status.connect(self.status.setText)
+        self.worker.rotation_status.connect(self.arduino_status.setText)
+        self.worker.error.connect(
+            lambda msg: QMessageBox.critical(self, "PERSIST — Hardware error", msg)
+        )
+        self.worker.reason.connect(self.status.setText)
+        self.worker.finished.connect(self.done)
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.worker.start()
+
+    @Slot(list, str)
+    def update_wavelength_options(self, options, current_wavelength):
+        selected = self.wavelength_setting.currentText()
+        self.wavelength_setting.blockSignals(True)
+        self.wavelength_setting.clear()
+        self.wavelength_setting.addItem("Use current sensor setting")
+        for option in options:
+            self.wavelength_setting.addItem(str(option))
+        available_items = [
+            self.wavelength_setting.itemText(i)
+            for i in range(self.wavelength_setting.count())
+        ]
+        if selected in available_items and selected != "Use current sensor setting":
+            self.wavelength_setting.setCurrentText(selected)
+        elif str(current_wavelength) in available_items:
+            self.wavelength_setting.setCurrentText(str(current_wavelength))
+        else:
+            self.wavelength_setting.setCurrentText("Use current sensor setting")
+        self.wavelength_setting.blockSignals(False)
+        self.ophir_status.setText(
+            f"Ophir Centauri: Connected · Filter {self.filter_setting.currentText()} "
+            f"· {current_wavelength}"
+        )
+
+    @Slot(int, int)
+    def on_cycle_started(self, cycle_number, total_cycles):
+        self.current_cycle_number = cycle_number
+        self.current_cycle_total = total_cycles
+        self.x.clear()
+        self.y.clear()
+        if self.active_trace is not None:
+            self.active_trace.setData([], [])
+        self.cycle_progress_label.setText(
+            f"Cycle {cycle_number} of {total_cycles}"
+        )
+        self.cycle_progress.setValue(
+            int((cycle_number - 1) / max(total_cycles, 1) * 100)
+        )
+
+    def _trace_palette(self):
+        """Return a theme-appropriate palette with clearly separated hues."""
+        palettes = {
+            "Dark+": ["#55c7a5", "#78a9ff", "#f2b36d", "#d98bd8", "#e6d36f", "#70c6d8", "#f08a8a"],
+            "Light+": ["#087f68", "#2864b4", "#b66a12", "#984aa3", "#8a7900", "#147f91", "#bd4545"],
+            "Solarized Dark": ["#2aa198", "#268bd2", "#cb4b16", "#d33682", "#b58900", "#6c9fbd", "#859900"],
+            "Monokai": ["#a6e22e", "#66d9ef", "#fd971f", "#f92672", "#ae81ff", "#e6db74", "#75d5a5"],
+            "Quiet Light": ["#407a52", "#3568a8", "#b36b24", "#9b579f", "#8c7b20", "#26818d", "#b34e4e"],
+        }
+        return palettes.get(self.theme, palettes["Dark+"])
+
+    def begin_graph_run(self, sample_name, batch_mode):
+        """Create fresh live plot items without disturbing completed traces."""
+        palette = self._trace_palette()
+        color = palette[self.trace_color_index % len(palette)]
+        self.active_trace_color_index = self.trace_color_index
+        self.trace_color_index += 1
+        self.current_sample_name = sample_name
+        self.active_batch_run = batch_mode
+
+        # Retire the initial empty placeholders or any prior active items.
+        retained_items = {id(trace["plot"]) for trace in self.graph_traces}
+        for old_item in (getattr(self, "curve", None), getattr(self, "average_curve_plot", None)):
+            if old_item is not None and id(old_item) not in retained_items:
+                self._remove_plot_item(old_item)
+
+        self.curve = self.graph.plot(pen=pg.mkPen(color, width=2))
+        self.average_curve_plot = self.graph.plot(
+            pen=pg.mkPen(color, width=2, style=Qt.PenStyle.DashLine)
+        )
+        if batch_mode:
+            legend_label = self._unique_trace_label(f"{sample_name} — batch mean")
+            self.graph_legend.addItem(self.average_curve_plot, legend_label)
+        else:
+            legend_label = self._unique_trace_label(sample_name)
+            self.graph_legend.addItem(self.curve, legend_label)
+        self.active_trace_label = legend_label
+        self.active_trace = self.curve
+        self.active_average_trace = self.average_curve_plot
+
+    def _unique_trace_label(self, label):
+        existing = {trace.get("label", "") for trace in self.graph_traces}
+        suffix = 2
+        candidate = label
+        while candidate in existing:
+            candidate = f"{label} ({suffix})"
+            suffix += 1
+        return candidate
+
+    def _remove_plot_item(self, item):
+        if item is None:
+            return
+        try:
+            self.graph_legend.removeItem(item)
+        except Exception:
+            pass
+        self.graph.removeItem(item)
+
+    def redraw_graph(self, latest_watts=None):
+        reference_values = []
+        if self.y:
+            reference_values.append(self.y[-1])
+        if self.average_y:
+            finite_average = [
+                value for value in self.average_y
+                if isinstance(value, (int, float)) and value == value
+            ]
+            if finite_average:
+                reference_values.append(finite_average[-1])
+        if latest_watts is not None:
+            reference_values.append(latest_watts)
+        for trace in self.graph_traces:
+            if trace["y"]:
+                reference_values.append(trace["y"][-1])
+        reference = reference_values[-1] if reference_values else 0.0
+        _, unit, scale = format_power(reference)
+        self.current_power_unit = unit
+
+        # Re-scale all retained traces together so a new measurement with a
+        # different magnitude never leaves older traces in the wrong unit.
+        for trace in self.graph_traces:
+            trace["plot"].setData(
+                trace["x"], [value * scale for value in trace["y"]]
+            )
+
+        if self.x and self.active_trace is not None:
+            self.active_trace.setData(self.x, [value * scale for value in self.y])
+            if self.follow_live.isChecked():
+                cutoff = max(0.0, self.x[-1] - self.window.value())
+                self.graph.setXRange(
+                    cutoff, max(self.window.value(), self.x[-1]), padding=0
+                )
+
+        if (self.average_x and self.average_y
+                and self.active_average_trace is not None):
+            average_points = [
+                (x, value * scale)
+                for x, value in zip(self.average_x, self.average_y)
+                if isinstance(value, (int, float)) and value == value
+            ]
+            self.active_average_trace.setData(
+                [point[0] for point in average_points],
+                [point[1] for point in average_points]
+            )
+
+        self.update_axis_labels(unit)
+
+    def set_box_zoom_enabled(self, enabled):
+        """Enable drag-to-zoom rectangle selection in the graph."""
+        view_box = self.graph.getViewBox()
+        if enabled:
+            self.follow_live.setChecked(False)
+            view_box.setMouseMode(pg.ViewBox.RectMode)
+            self.box_zoom_button.setText("Box zoom: ON")
+        else:
+            view_box.setMouseMode(pg.ViewBox.PanMode)
+            self.box_zoom_button.setText("Box zoom")
+
+    def set_graph_cursor_enabled(self, enabled):
+        self.cursor_v_line.setVisible(enabled)
+        self.cursor_h_line.setVisible(enabled)
+        if not enabled:
+            self.cursor_readout.setText("t: —    P: —")
+
+    def update_graph_cursor(self, scene_position):
+        if not self.cursor_enabled.isChecked():
+            return
+        view_box = self.graph.getPlotItem().getViewBox()
+        if not view_box.sceneBoundingRect().contains(scene_position):
+            return
+        point = view_box.mapSceneToView(scene_position)
+        self.cursor_v_line.setPos(point.x())
+        self.cursor_h_line.setPos(point.y())
+        self.cursor_readout.setText(
+            f"t: {point.x():.5g} s    P: {point.y():.5g} {self.current_power_unit}"
+        )
+
+    def prompt_for_sample_name(self):
+        """Ask for a sample name before creating output files for a run."""
+        sample_name, accepted = QInputDialog.getText(
+            self,
+            "Sample name",
+            "Enter the sample name for this experiment:",
+            text=self.last_sample_name
+        )
+        if not accepted:
+            return None
+        sample_name = sample_name.strip()
+        if not sample_name:
+            QMessageBox.warning(
+                self, "Sample name required",
+                "Please enter a sample name before starting the experiment."
+            )
+            return None
+        return sample_name
+
+    @staticmethod
+    def sample_filename_part(sample_name):
+        """Convert a sample label into a Windows-safe filename component."""
+        safe = re.sub(r'[<>:"/\\\\|?*]+', "_", sample_name.strip())
+        safe = re.sub(r"\s+", "_", safe).strip(" ._")
+        return safe or "Sample"
+
+    def fit_graph_to_data(self):
+        """Show the complete available trace, including older samples."""
+        self.box_zoom_button.setChecked(False)
+        self.follow_live.setChecked(False)
+        self.graph.getPlotItem().enableAutoRange()
+        self.graph.getPlotItem().autoRange(padding=0.05)
+
+    def reset_graph_view(self):
+        """Return to the latest configured time window and automatic Y scale."""
+        self.box_zoom_button.setChecked(False)
+        self.follow_live.setChecked(True)
+        plot_item = self.graph.getPlotItem()
+        plot_item.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
+        plot_item.enableAutoRange(axis=pg.ViewBox.XAxis, enable=False)
+        if self.x:
+            right = self.x[-1]
+            left = max(0.0, right - self.window.value())
+            self.graph.setXRange(left, max(self.window.value(), right), padding=0)
+        else:
+            self.graph.setXRange(0, self.window.value(), padding=0)
+        plot_item.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
+
+    def zoom_graph(self, factor):
+        """Zoom both axes around the current view centre."""
+        self.follow_live.setChecked(False)
+        self.graph.getViewBox().scaleBy((factor, factor))
+
+    def on_follow_live_changed(self, enabled):
+        if enabled:
+            self.reset_graph_view()
+
+    def update_axis_labels(self, power_unit):
+        # Larger, accent-coloured labels with extra separation from tick labels.
+        theme_colors = {
+            "Dark+": "#007acc",
+            "Light+": "#176b9a",
+            "Solarized Dark": "#268bd2",
+            "Monokai": "#a6e22e",
+            "Quiet Light": "#407a52",
+        }
+        accent = theme_colors.get(self.theme, "#007acc")
+        label_style = {"font-size": "12pt", "color": accent}
+        self.graph.setLabel(
+            "left", "Optical power", units=power_unit, **label_style
+        )
+        self.graph.setLabel(
+            "bottom", "Elapsed time", units="s", **label_style
+        )
+
+    @Slot(list, list)
+    def update_average_curve(self, times, values):
+        self.average_x = list(times)
+        self.average_y = list(values)
+        self.redraw_graph()
+
+    def stop(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.status.setText("Stopping…")
+
+    @Slot(float, float, int, float)
+    def on_sample(self, watts, timestamp, status_code, elapsed):
+        self.x.append(elapsed)
+        self.y.append(watts)
+
+        display_value, unit, scale = format_power(watts)
+        self.readout.setText(f"{display_value:.7g}")
+        self.readout_unit.setText(unit)
+        self.redraw_graph(watts)
+
+        displayed_values = [value * scale for value in self.y]
+        if displayed_values:
+            self.samples.setText(str(len(displayed_values)))
+            self.avg.setText(
+                f"{sum(displayed_values) / len(displayed_values):.7g} {unit}"
+            )
+            self.minimum.setText(f"{min(displayed_values):.7g} {unit}")
+            self.maximum.setText(f"{max(displayed_values):.7g} {unit}")
+
+    @Slot()
+    def done(self):
+        # Freeze only the result appropriate to this run: a single trace for a
+        # single measurement, or the batch mean for a batch acquisition.
+        if self.active_batch_run:
+            self._remove_plot_item(self.active_trace)
+            if self.average_x and self.average_y:
+                self.graph_traces.append({
+                    "plot": self.active_average_trace,
+                    "x": list(self.average_x),
+                    "y": list(self.average_y),
+                    "label": self.active_trace_label,
+                    "color_index": self.active_trace_color_index,
+                })
+            else:
+                self._remove_plot_item(self.active_average_trace)
+        else:
+            self._remove_plot_item(self.active_average_trace)
+            if self.x and self.y:
+                self.graph_traces.append({
+                    "plot": self.active_trace,
+                    "x": list(self.x),
+                    "y": list(self.y),
+                    "label": self.active_trace_label,
+                    "color_index": self.active_trace_color_index,
+                })
+            else:
+                self._remove_plot_item(self.active_trace)
+
+        self.active_trace = None
+        self.active_average_trace = None
+        self.worker = None
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.cycle_progress.setValue(100)
+        if self.current_cycle_total > 1:
+            self.cycle_progress_label.setText(
+                f"{self.current_cycle_number} of {self.current_cycle_total} cycles finished"
+            )
+        else:
+            self.cycle_progress_label.setText("Acquisition finished")
+        self.redraw_graph()
+
+    def clear(self):
+        """Clear the comparison history without touching any saved CSV data."""
+        for trace in self.graph_traces:
+            self._remove_plot_item(trace["plot"])
+        self.graph_traces.clear()
+        self.x.clear()
+        self.y.clear()
+        self.average_x.clear()
+        self.average_y.clear()
+        running = self.worker is not None and self.worker.isRunning()
+        if running:
+            # Keep the current run visible and let it continue from a clean slate.
+            if self.active_trace is not None:
+                self.active_trace.setData([], [])
+            if self.active_average_trace is not None:
+                self.active_average_trace.setData([], [])
+        else:
+            self._remove_plot_item(self.active_trace)
+            self._remove_plot_item(self.active_average_trace)
+            self.active_trace = None
+            self.active_average_trace = None
+        self.readout.setText("--")
+        self.readout_unit.setText("W")
+        self.graph.setLabel("left", "Optical power", units="W")
+        self.avg.setText("--")
+        self.minimum.setText("--")
+        self.maximum.setText("--")
+        self.samples.setText("0")
+        self.cursor_readout.setText("t: —    P: —")
+        self.trace_color_index = 0
+

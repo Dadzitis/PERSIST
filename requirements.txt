@@ -1,0 +1,1 @@
+PySide6\npyqtgraph\nnumpy\npandas\npyserial\n# Windows only: pywin32 (required for the Ophir COM interface)\n
