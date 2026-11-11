@@ -1,0 +1,13 @@
+*.hex
+*.elf
+*.o
+*.d
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+*.csv
+*.xlsx
+.env
+.env.*
+secrets.h
