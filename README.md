@@ -23,6 +23,17 @@ The current system consists of several interconnected parts:
 
 The application is written in Python.
 
+- Windows 10/11 (current development environment)
+- Python 3.11 or later
+
+Python packages required by the application are listed in `requirements.txt`.
+
+Install them using:
+
+```bash
+pip install -r requirements.txt
+```
+
 The software is organized into separate modules for the user interface, hardware communication and data handling.
 
 ```text
@@ -105,3 +116,4 @@ PERSIST/
 ## Notes
 
 PERSIST is an evolving project, and its software and hardware components are continuously being tested and improved.
+
