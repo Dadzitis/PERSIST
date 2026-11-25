@@ -12,12 +12,13 @@ class RotationController:
     COMMAND_DELAY_S = 0.1
     RESET_SETTLE_S = 2.0
 
-    def __init__(self, port: str):
+    def __init__(self, port: str, command_callback=None):
         self.port = str(port).strip()
         if not self.port:
             raise ValueError("No COM port selected for the rotation controller.")
         self.connection = None
         self.position = "unknown"
+        self.command_callback = command_callback
 
     @property
     def is_open(self):
@@ -53,6 +54,8 @@ class RotationController:
                 f"Incomplete serial write to {self.port}: "
                 f"{written}/{len(payload)} bytes."
             )
+        if self.command_callback is not None:
+            self.command_callback(payload.decode("ascii"))
         time.sleep(self.COMMAND_DELAY_S)
 
     def rotate_to_source(self):

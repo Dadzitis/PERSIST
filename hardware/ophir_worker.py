@@ -32,7 +32,9 @@ class OphirWorker(QThread):
         self, filename, mode, duration, threshold_mw, direction,
         filter_setting, wavelength_setting, batch_enabled=False,
         cycle_count=1, average_step_ms=1.0, output_directory=None,
-        base_name="measurement", rotation_port="COM3", irradiation_duration=5.0
+        base_name="measurement", rotation_port="COM3", irradiation_duration=5.0,
+        xray_controller=None, xray_enabled=False, xray_inhibit=False,
+        rotation_log_callback=None
     ):
         super().__init__()
         self.filename = filename
@@ -49,6 +51,10 @@ class OphirWorker(QThread):
         self.base_name = base_name
         self.rotation_port = rotation_port
         self.irradiation_duration = max(0.0, float(irradiation_duration))
+        self.xray_controller = xray_controller
+        self.xray_enabled = bool(xray_enabled)
+        self.xray_inhibit = bool(xray_inhibit)
+        self.rotation_log_callback = rotation_log_callback
         self.stop_requested = False
 
     def stop(self):
@@ -201,8 +207,15 @@ class OphirWorker(QThread):
             self.rotation_status.emit(
                 f"Rotation controller: Connecting on {self.rotation_port}…"
             )
-            rotation = RotationController(self.rotation_port)
+            rotation = RotationController(self.rotation_port, command_callback=self.rotation_log_callback)
             rotation.open()
+            if self.xray_enabled:
+                if self.xray_controller is None or not self.xray_controller.is_open:
+                    raise RuntimeError("X-ray controller is enabled for this run, but its separate COM connection is not open.")
+                # Match the original VB.NET sequence: enable INP1 before the
+                # first irradiation cycle, followed by its additional 100 ms pause.
+                self.xray_controller.send_command("B", 1)
+                time.sleep(0.1)
             self.rotation_status.emit(
                 f"Rotation controller: Serial connected · {self.rotation_port} · 9600 baud"
             )
@@ -231,6 +244,10 @@ class OphirWorker(QThread):
                     f"Rotation controller: Moving to source position · cycle {cycle_number}"
                 )
                 rotation.rotate_to_source()
+                if self.xray_enabled:
+                    self.xray_controller.send_command("C", 1)
+                    if self.xray_inhibit:
+                        self.xray_controller.send_command("D", 0)
 
                 irradiation_t0 = time.monotonic()
                 while (time.monotonic() - irradiation_t0 < self.irradiation_duration
@@ -248,6 +265,11 @@ class OphirWorker(QThread):
                     "Rotation controller: Moving to detector position"
                 )
                 rotation.rotate_to_detector()
+                if self.xray_enabled:
+                    if self.xray_inhibit:
+                        self.xray_controller.send_command("D", 1)
+                    else:
+                        self.xray_controller.send_command("C", 0)
                 self.rotation_status.emit(
                     f"Rotation controller: Detector position commanded · {self.rotation_port}"
                 )
@@ -391,6 +413,18 @@ class OphirWorker(QThread):
         except Exception as exc:
             self.error.emit(f"{exc}\n\n{traceback.format_exc()}")
         finally:
+            # Mirror the original VB.NET end-of-run reset. This is a software
+            # command sequence, not confirmation of physical relay state.
+            if self.xray_enabled and self.xray_controller is not None and self.xray_controller.is_open:
+                for index, (command, value) in enumerate((("B", 0), ("C", 0), ("D", 0))):
+                    try:
+                        self.xray_controller.send_command(command, value)
+                    except Exception as xray_exc:
+                        self.rotation_status.emit(
+                            f"X-ray controller: cleanup command {command},{value} failed — {xray_exc}"
+                        )
+                    if index < 2:
+                        time.sleep(0.1)  # Original VB.NET pauses between cleanup writes.
             # If Stop was pressed during irradiation, return the sample to its
             # detector-facing home position before releasing the serial port.
             if rotation is not None:

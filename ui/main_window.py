@@ -7,7 +7,7 @@ from pathlib import Path
 from datetime import datetime
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import Qt, Slot, Signal
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
     QDoubleSpinBox, QLineEdit, QFileDialog, QHBoxLayout, QVBoxLayout,
@@ -17,11 +17,14 @@ from PySide6.QtWidgets import (
 
 from data.csv_utils import make_unique_csv_path, prepare_csv_file, format_power
 from hardware.ophir_worker import OphirWorker
+from hardware.xray_relay import XRayRelayController
 from ui.preferences import PreferencesDialog
 from ui.themes import THEMES, apply_theme
 
 
 class MainWindow(QMainWindow):
+    console_log = Signal(str, str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PERSIST")
@@ -29,6 +32,8 @@ class MainWindow(QMainWindow):
         self.theme = "Dark+"
         self.build_menu_bar()
         self.worker = None
+        self.xray_relay = None
+        self.console_log.connect(self._append_console_log)
         self.x, self.y = [], []
         self.average_x, self.average_y = [], []
         self.current_cycle_number = 0
@@ -220,13 +225,61 @@ class MainWindow(QMainWindow):
 
         hardware_box = QGroupBox("CONNECTED HARDWARE")
         hardware_layout = QVBoxLayout(hardware_box)
+        hardware_layout.setContentsMargins(10, 10, 10, 10)
+        hardware_layout.setSpacing(5)
+
         self.ophir_status = QLabel("Ophir Centauri: Not checked")
-        self.arduino_status = QLabel("Rotation controller: COM3 · connects on Start")
-        self.controller_status = QLabel("Irradiation controller: Not integrated")
-        for item in (self.ophir_status, self.arduino_status, self.controller_status):
-            item.setWordWrap(True)
-            item.setStyleSheet("padding: 4px 0;")
-            hardware_layout.addWidget(item)
+        self.arduino_status = QLabel("Rotation controller: Disconnected")
+        self.controller_status = QLabel("X-ray relay: Disconnected")
+        for status_label in (
+            self.ophir_status, self.arduino_status, self.controller_status
+        ):
+            status_label.setWordWrap(True)
+            status_label.setStyleSheet("padding: 3px 5px;")
+            hardware_layout.addWidget(status_label)
+
+        # Keep the serial-port selectors compact and in the same flat layout
+        # used by the original hardware panel (no nested device cards).
+        rotation_port_row = QHBoxLayout()
+        rotation_port_row.addWidget(QLabel("Rotation COM port"))
+        self.rotation_port = QComboBox()
+        self.rotation_port.setEditable(True)
+        self.rotation_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.rotation_port.setToolTip(
+            "Serial port for the rotation Arduino (9600 baud, 8-N-1)."
+        )
+        self.refresh_rotation_ports_button = QPushButton("Refresh")
+        self.refresh_rotation_ports_button.setMaximumWidth(76)
+        self.refresh_rotation_ports_button.clicked.connect(self.refresh_rotation_ports)
+        rotation_port_row.addWidget(self.rotation_port, 1)
+        rotation_port_row.addWidget(self.refresh_rotation_ports_button)
+        hardware_layout.addLayout(rotation_port_row)
+
+        xray_port_row = QHBoxLayout()
+        xray_port_row.addWidget(QLabel("X-ray relay COM port"))
+        self.xray_port = QComboBox()
+        self.xray_port.setEditable(True)
+        self.xray_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.xray_port.setToolTip(
+            "Separate serial port for the X-ray relay Arduino (9600 baud, 8-N-1)."
+        )
+        self.refresh_xray_ports_button = QPushButton("Refresh")
+        self.refresh_xray_ports_button.setMaximumWidth(76)
+        self.refresh_xray_ports_button.clicked.connect(self.refresh_xray_ports)
+        xray_port_row.addWidget(self.xray_port, 1)
+        xray_port_row.addWidget(self.refresh_xray_ports_button)
+        hardware_layout.addLayout(xray_port_row)
+
+        xray_connection_row = QHBoxLayout()
+        self.xray_connect_button = QPushButton("Connect X-ray relay")
+        self.xray_disconnect_button = QPushButton("Disconnect")
+        self.xray_disconnect_button.setEnabled(False)
+        self.xray_connect_button.clicked.connect(self.connect_xray_relay)
+        self.xray_disconnect_button.clicked.connect(self.disconnect_xray_relay)
+        xray_connection_row.addWidget(self.xray_connect_button)
+        xray_connection_row.addWidget(self.xray_disconnect_button)
+        hardware_layout.addLayout(xray_connection_row)
+
         side.addWidget(hardware_box, 1)
         side.addStretch()
         overview.addLayout(side, 1)
@@ -255,24 +308,6 @@ class MainWindow(QMainWindow):
             "Time spent facing the source before rotating to the detector. "
             "The VBE project used 5 seconds as its default."
         )
-        self.rotation_port = QComboBox()
-        self.rotation_port.setEditable(True)
-        self.rotation_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.rotation_port.setToolTip(
-            "Select the Arduino rotation-controller port (9600 baud, 8-N-1), "
-            "or type a COM port manually."
-        )
-        self.refresh_rotation_ports_button = QPushButton("Refresh")
-        self.refresh_rotation_ports_button.setToolTip(
-            "Rescan Windows for connected serial/COM ports."
-        )
-        self.refresh_rotation_ports_button.clicked.connect(
-            self.refresh_rotation_ports
-        )
-        rotation_port_row = QHBoxLayout()
-        rotation_port_row.setContentsMargins(0, 0, 0, 0)
-        rotation_port_row.addWidget(self.rotation_port, 1)
-        rotation_port_row.addWidget(self.refresh_rotation_ports_button)
         self.batch_enabled = QComboBox()
         self.batch_enabled.addItems(["Single measurement", "Batch"])
         self.cycle_count = QDoubleSpinBox()
@@ -290,16 +325,28 @@ class MainWindow(QMainWindow):
         acquisition_grid.addWidget(self.duration, 0, 3)
         acquisition_grid.addWidget(QLabel("Irradiation duration"), 1, 0)
         acquisition_grid.addWidget(self.irradiation_duration, 1, 1)
-        acquisition_grid.addWidget(QLabel("Rotation COM port"), 1, 2)
-        rotation_port_widget = QWidget()
-        rotation_port_widget.setLayout(rotation_port_row)
-        acquisition_grid.addWidget(rotation_port_widget, 1, 3)
         acquisition_grid.addWidget(QLabel("Run type"), 2, 0)
         acquisition_grid.addWidget(self.batch_enabled, 2, 1)
         acquisition_grid.addWidget(QLabel("Number of cycles"), 2, 2)
         acquisition_grid.addWidget(self.cycle_count, 2, 3)
         acquisition_grid.addWidget(QLabel("Average time step"), 3, 0)
         acquisition_grid.addWidget(self.average_step, 3, 1)
+
+        # These are acquisition behaviour options, not hardware connection settings.
+        self.xray_cycle_enabled = QCheckBox("Control X-ray relay during cycles")
+        self.xray_inhibit_enabled = QCheckBox("Use inhibit sequence")
+        self.xray_cycle_enabled.setToolTip(
+            "Runs the original VB.NET B/C/D command sequence during cyclic measurements. "
+            "Requires the separate X-ray Arduino connection."
+        )
+        self.xray_inhibit_enabled.setToolTip(
+            "Selects the original VB.NET inhibit sequence for irradiation/measurement transitions."
+        )
+        self.xray_inhibit_enabled.setEnabled(False)
+        self.xray_cycle_enabled.toggled.connect(self.xray_inhibit_enabled.setEnabled)
+        acquisition_grid.addWidget(self.xray_cycle_enabled, 4, 0, 1, 2)
+        acquisition_grid.addWidget(self.xray_inhibit_enabled, 4, 2, 1, 2)
+
         acquisition_note = QLabel(
             "Each cycle rotates to the source (A,0), waits for irradiation, "
             "rotates to the detector (A,1), then acquires. Continuous mode performs "
@@ -308,9 +355,10 @@ class MainWindow(QMainWindow):
         )
         acquisition_note.setWordWrap(True)
         acquisition_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
-        acquisition_grid.addWidget(acquisition_note, 4, 0, 1, 4)
+        acquisition_grid.addWidget(acquisition_note, 5, 0, 1, 4)
         self.tabs.addTab(acquisition_tab, "Acquisition")
         self.refresh_rotation_ports()
+        self.refresh_xray_ports()
 
         sensor_tab = QWidget()
         sensor_grid = QGridLayout(sensor_tab)
@@ -377,8 +425,7 @@ class MainWindow(QMainWindow):
         display_grid.addWidget(display_note, 1, 0, 1, 3)
         self.tabs.addTab(display_tab, "Display")
 
-        # Debug console is a separate panel below the configuration tabs.
-        # It is enabled from Preferences and is not part of the tab bar.
+        # Debug console is hosted in a separate, resizable pop-out window.
         self.debug_console_panel = QWidget()
         debug_layout = QVBoxLayout(self.debug_console_panel)
         debug_layout.setContentsMargins(8, 8, 8, 8)
@@ -434,7 +481,8 @@ class MainWindow(QMainWindow):
         debug_layout.addWidget(command_row_widget, 0)
 
         console_note = QLabel(
-            "Preview only — serial commands are not transmitted in this version."
+            "X-ray Controller accepts <B,0/1>, <C,0/1> and <D,0/1> when connected. "
+            "Rotation Controller console commands remain preview-only."
         )
         console_note.setWordWrap(True)
         console_note.setStyleSheet("color: #d6ad60; font-size: 9px;")
@@ -442,8 +490,13 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
         debug_layout.addWidget(console_note, 0)
-        root.addWidget(self.debug_console_panel, 0)
-        self.debug_console_panel.hide()
+        self.debug_console_dialog = QDialog(self)
+        self.debug_console_dialog.setWindowTitle("PERSIST — Debug Console")
+        self.debug_console_dialog.resize(850, 430)
+        popup_layout = QVBoxLayout(self.debug_console_dialog)
+        popup_layout.setContentsMargins(8, 8, 8, 8)
+        popup_layout.addWidget(self.debug_console_panel)
+        self.debug_console_panel.show()
 
         self.mode.currentTextChanged.connect(self.update_mode)
         self.batch_enabled.currentTextChanged.connect(self.update_mode)
@@ -460,11 +513,37 @@ class MainWindow(QMainWindow):
         preferences_action.triggered.connect(self.open_preferences)
 
         help_menu = self.menuBar().addMenu("&Help")
+        self.debug_console_action = help_menu.addAction("Debug Console…")
+        self.debug_console_action.triggered.connect(self.open_debug_console)
         about_action = help_menu.addAction("About PERSIST")
         about_action.triggered.connect(self.show_about)
 
     def set_debug_console_enabled(self, enabled):
-        self.debug_console_panel.setVisible(enabled)
+        self.debug_console_action.setVisible(bool(enabled))
+        if not enabled:
+            self.debug_console_dialog.hide()
+
+    def open_debug_console(self):
+        self.debug_console_dialog.show()
+        self.debug_console_dialog.raise_()
+        self.debug_console_dialog.activateWindow()
+
+    def _append_console_log(self, device, message):
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        safe_device = (device.replace("&", "&amp;").replace("<", "&lt;")
+                       .replace(">", "&gt;"))
+        safe_message = (message.replace("&", "&amp;").replace("<", "&lt;")
+                        .replace(">", "&gt;"))
+        self.console_output.append(
+            f'<span style="color:#8cd6a5">{timestamp} [{safe_device}] '
+            f'{safe_message}</span>'
+        )
+
+    def log_serial_command(self, device, direction, payload, result=""):
+        detail = f"{direction} {payload}"
+        if result:
+            detail += f" — {result}"
+        self.console_log.emit(device, detail)
 
     def clear_console(self):
         self.console_output.clear()
@@ -474,20 +553,30 @@ class MainWindow(QMainWindow):
         if not command:
             return
         target = self.console_target.currentText()
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        self.console_output.append(
-            f'<span style="color:#8cd6a5">{timestamp} [LOCAL] {target} &gt; '
-            f'{command.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</span>'
-        )
-        self.console_output.append(
-            '<span style="color:#f0c674">[NOT SENT] Controller serial communication '
-            'is not integrated yet.</span>'
-        )
+        if target == "X-ray Controller":
+            match = re.fullmatch(r"<\s*([BCD])\s*,\s*([01])\s*>", command, re.IGNORECASE)
+            if not match:
+                self.log_serial_command(target, "INFO", "", "Rejected: expected <B/C/D,0/1>")
+            elif self.xray_relay is None or not self.xray_relay.is_open:
+                self.log_serial_command(target, "INFO", "", "Not sent: controller disconnected")
+            else:
+                try:
+                    command_id = match.group(1).upper()
+                    command_value = int(match.group(2))
+                    self.xray_relay.send_command(command_id, command_value)
+                    self.controller_status.setText(
+                        f"X-ray controller: <{command_id},{command_value}> sent · "
+                        f"{self.xray_relay.port} (acknowledgement not verified)"
+                    )
+                except Exception as exc:
+                    self.log_serial_command(target, "ERROR", "", str(exc))
+        else:
+            self.log_serial_command(target, "INFO", "", "Rotation raw console transmission is not enabled")
         self.console_command.clear()
 
     def open_preferences(self):
         dialog = PreferencesDialog(
-            self.theme, self.debug_console_panel.isVisible(), self
+            self.theme, self.debug_console_action.isVisible(), self
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply_theme(dialog.selected_theme())
@@ -575,6 +664,82 @@ class MainWindow(QMainWindow):
                 "Rotation controller: No serial ports detected · connect USB and Refresh"
             )
 
+    def refresh_xray_ports(self):
+        """Refresh the independently selectable X-ray relay serial port."""
+        previous = self.xray_port.currentText().strip()
+        ports = sorted(
+            list_ports.comports(),
+            key=lambda item: (
+                0 if (item.vid is not None and item.pid is not None) else 1,
+                item.device.casefold(),
+            ),
+        )
+        self.xray_port.blockSignals(True)
+        self.xray_port.clear()
+        for port in ports:
+            description = (port.description or "Serial device").strip()
+            self.xray_port.addItem(
+                f"{port.device} — {description}", userData=port.device
+            )
+        available = [self.xray_port.itemData(i) for i in range(self.xray_port.count())]
+        if previous in available:
+            self.xray_port.setCurrentIndex(available.index(previous))
+        elif previous.upper().split(" — ")[0] in available:
+            self.xray_port.setCurrentIndex(
+                available.index(previous.upper().split(" — ")[0])
+            )
+        elif ports:
+            self.xray_port.setCurrentIndex(0)
+        else:
+            self.xray_port.setEditText(previous or "COM4")
+        self.xray_port.blockSignals(False)
+
+    def connect_xray_relay(self):
+        if self.xray_relay is not None and self.xray_relay.is_open:
+            return
+        port = self.xray_port.currentData() or self.xray_port.currentText().strip()
+        rotation_port = (
+            self.rotation_port.currentData() or self.rotation_port.currentText().strip()
+        )
+        if port.upper() == rotation_port.upper():
+            QMessageBox.warning(
+                self, "Serial port conflict",
+                "The X-ray relay and rotation controller cannot use the same COM port."
+            )
+            return
+        try:
+            controller = XRayRelayController(port, command_callback=lambda payload: self.log_serial_command("X-ray Arduino", "TX", payload))
+            controller.open()
+            self.xray_relay = controller
+            self.controller_status.setText(
+                f"X-ray relay: Serial connected · {port} · 9600 baud · state unknown"
+            )
+            self.xray_connect_button.setEnabled(False)
+            self.xray_disconnect_button.setEnabled(True)
+        except Exception as exc:
+            self.xray_relay = None
+            self.controller_status.setText(f"X-ray relay: Connection failed · {exc}")
+            QMessageBox.critical(self, "X-ray relay connection failed", str(exc))
+
+    def disconnect_xray_relay(self):
+        if self.xray_relay is not None:
+            try:
+                self.xray_relay.close()
+            except Exception as exc:
+                QMessageBox.warning(
+                    self, "X-ray relay disconnect warning",
+                    f"Could not cleanly close the relay connection: {exc}"
+                )
+            finally:
+                self.xray_relay = None
+        self.controller_status.setText("X-ray relay: Disconnected · OFF command attempted")
+        self.xray_connect_button.setEnabled(True)
+        self.xray_disconnect_button.setEnabled(False)
+    def closeEvent(self, event):
+        # Best-effort relay OFF command on application exit.
+        self.disconnect_xray_relay()
+        event.accept()
+
     def browse(self):
         name, _ = QFileDialog.getSaveFileName(
             self, "Save CSV", self.filename.text(), "CSV files (*.csv)"
@@ -603,6 +768,35 @@ class MainWindow(QMainWindow):
     def start(self):
         if self.worker and self.worker.isRunning():
             return
+
+        rotation_port = (
+            self.rotation_port.currentData() or self.rotation_port.currentText()
+        ).strip().split(" — ", 1)[0]
+        if (
+            self.xray_relay is not None
+            and self.xray_relay.is_open
+            and rotation_port.upper() == self.xray_relay.port.upper()
+        ):
+            QMessageBox.warning(
+                self, "Serial port conflict",
+                "The rotation controller and X-ray relay are configured on the same "
+                "COM port. Select separate ports before starting an experiment."
+            )
+            return
+
+        if self.xray_cycle_enabled.isChecked():
+            if self.xray_relay is None or not self.xray_relay.is_open:
+                QMessageBox.warning(
+                    self, "X-ray controller not connected",
+                    "Connect the separate X-ray controller Arduino before starting a run with X-ray control enabled."
+                )
+                return
+            if self.xray_relay.port.upper() == rotation_port.upper():
+                QMessageBox.warning(
+                    self, "Serial port conflict",
+                    "The X-ray and rotation controllers must use different COM ports."
+                )
+                return
 
         sample_name = self.prompt_for_sample_name()
         if sample_name is None:
@@ -709,7 +903,11 @@ class MainWindow(QMainWindow):
             output_directory=output_dir if batch else path.parent,
             base_name=path.stem,
             rotation_port=selected_rotation_port,
-            irradiation_duration=self.irradiation_duration.value()
+            irradiation_duration=self.irradiation_duration.value(),
+            xray_controller=self.xray_relay,
+            xray_enabled=self.xray_cycle_enabled.isChecked(),
+            xray_inhibit=self.xray_inhibit_enabled.isChecked(),
+            rotation_log_callback=lambda payload: self.log_serial_command("Rotation Arduino", "TX", payload)
         )
         self.worker.sample.connect(self.on_sample)
         self.worker.cycle_started.connect(self.on_cycle_started)
