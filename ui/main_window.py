@@ -1,13 +1,15 @@
 import sys
 import time
 import re
+import math
 
 from serial.tools import list_ports
 from pathlib import Path
 from datetime import datetime
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Slot, Signal, QSettings
+from PySide6.QtCore import Qt, Slot, Signal, QSettings, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
     QDoubleSpinBox, QLineEdit, QFileDialog, QHBoxLayout, QVBoxLayout,
@@ -23,16 +25,179 @@ from ui.preferences import PreferencesDialog
 from ui.themes import THEMES, apply_theme
 
 
+class ElapsedTimeAxis(pg.AxisItem):
+    """Display elapsed seconds as seconds, minutes, or hours without SI prefixes."""
+
+    UNITS = ((1.0, "s"), (60.0, "min"), (3600.0, "h"))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.display_divisor = 1.0
+        self.display_unit = "s"
+
+    def set_display_unit(self, visible_span):
+        if visible_span >= 3600.0:
+            divisor, unit = self.UNITS[2]
+        elif visible_span > 60.0:
+            divisor, unit = self.UNITS[1]
+        else:
+            divisor, unit = self.UNITS[0]
+        changed = (divisor, unit) != (self.display_divisor, self.display_unit)
+        self.display_divisor, self.display_unit = divisor, unit
+        if changed:
+            self.picture = None
+            self.update()
+        return changed
+
+    @staticmethod
+    def _format_tick(value):
+        if abs(value) < 0.01 and value != 0:
+            return f"{value:.2g}"
+        return f"{value:.3g}"
+
+    def tickStrings(self, values, scale, spacing):
+        if self.logMode:
+            return self.logTickStrings(values, scale, spacing)
+        return [self._format_tick(value * scale / self.display_divisor)
+                for value in values]
+
+    def logTickStrings(self, values, scale, spacing):
+        return [self._format_tick((10.0 ** value) * scale / self.display_divisor)
+                for value in values]
+
+
+class RotationIndicator(QWidget):
+    """Top-down illustration of the sample holder's commanded orientation."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(138, 150)
+        self.setMaximumWidth(160)
+        self.setToolTip(
+            "Shows the last rotation command. The controller does not report "
+            "the mechanism's measured physical position."
+        )
+        self.position = "unknown"
+        self.angle = 90.0
+        self.start_angle = self.angle
+        self.target_angle = self.angle
+        self.target_position = "unknown"
+        self.move_started = 0.0
+        self.moving = False
+        self.timer = QTimer(self)
+        self.timer.setInterval(30)
+        self.timer.timeout.connect(self._animate)
+
+    def move_to(self, position):
+        self.position = f"Moving to {position}"
+        self.target_position = position
+        self.start_angle = self.angle
+        self.target_angle = 0.0 if position == "source" else 180.0
+        self.move_started = time.monotonic()
+        self.moving = True
+        self.timer.start()
+        self.update()
+
+    def set_commanded_position(self, position):
+        self.timer.stop()
+        self.angle = 0.0 if position == "source" else 180.0
+        self.target_angle = self.angle
+        self.position = position
+        self.moving = False
+        self.update()
+
+    def set_unknown(self):
+        self.timer.stop()
+        self.position = "unknown"
+        self.moving = False
+        self.angle = 90.0
+        self.update()
+
+    def _animate(self):
+        fraction = min(1.0, (time.monotonic() - self.move_started) / 0.8)
+        eased = fraction * fraction * (3.0 - 2.0 * fraction)
+        self.angle = self.start_angle + (self.target_angle - self.start_angle) * eased
+        if fraction >= 1.0:
+            self.timer.stop()
+            self.position = self.target_position
+        self.update()
+
+    def stop_motion(self):
+        if self.moving:
+            self.set_unknown()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.setPen(QColor("#d7e0e8"))
+        painter.drawText(4, 17, self.width() - 8, 15,
+                         Qt.AlignmentFlag.AlignCenter, "SAMPLE POSITION")
+
+        cx = self.width() / 2
+        cy = self.height() / 2 + 2
+        radius = min(23.0, (self.height() - 84.0) / 2)
+        source_y = cy - radius - 12
+        detector_y = cy + radius + 12
+
+        painter.setPen(QPen(QColor("#55c7a5"), 1.5))
+        painter.setBrush(QBrush(QColor("#173942")))
+        painter.drawRoundedRect(int(cx - 26), int(source_y - 4), 52, 8, 3, 3)
+        painter.setPen(QColor("#cbd5dc"))
+        painter.drawText(int(cx - 30), int(source_y - 17), 60, 12,
+                         Qt.AlignmentFlag.AlignCenter, "SOURCE")
+
+        painter.setPen(QPen(QColor("#8296a3"), 1.5))
+        painter.setBrush(QBrush(QColor("#343d45")))
+        painter.drawRoundedRect(int(cx - 29), int(detector_y - 4), 58, 8, 3, 3)
+        painter.setPen(QColor("#cbd5dc"))
+        painter.drawText(int(cx - 35), int(detector_y + 7), 70, 12,
+                         Qt.AlignmentFlag.AlignCenter, "DETECTOR")
+
+        painter.setPen(QPen(QColor("#52717b"), 1.5))
+        painter.setBrush(QBrush(QColor("#16434b")))
+        painter.drawEllipse(int(cx - radius), int(cy - radius),
+                            int(radius * 2), int(radius * 2))
+        painter.setPen(QPen(QColor("#83a0a8"), 1))
+        painter.setBrush(QBrush(QColor("#71919a")))
+        painter.drawEllipse(int(cx - 5), int(cy - 5), 10, 10)
+
+        radians = math.radians(self.angle - 90.0)
+        sample_x = cx + math.cos(radians) * (radius - 6)
+        sample_y = cy + math.sin(radians) * (radius - 6)
+        sample_color = QColor("#f2b36d" if self.position != "unknown" else "#9aa3ad")
+        painter.setPen(QPen(QColor("#fff0d6"), 1))
+        painter.setBrush(QBrush(sample_color))
+        painter.save()
+        painter.translate(sample_x, sample_y)
+        painter.rotate(self.angle)
+        painter.drawRoundedRect(-7, -4, 14, 8, 2, 2)
+        painter.restore()
+
+        painter.setPen(QColor("#9fb5bc"))
+        if self.position in ("source", "detector"):
+            label = f"{self.position.title()} command"
+        else:
+            label = "Moving…" if self.position.startswith("Moving") else "Position unknown"
+        painter.drawText(2, self.height() - 3, self.width() - 4, 13,
+                         Qt.AlignmentFlag.AlignCenter, label)
+
+
 class MainWindow(QMainWindow):
     console_log = Signal(str, str)
+    GRAPH_UPDATE_INTERVAL_MS = 100
+    MAX_GRAPH_POINTS = 2500
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PERSIST")
         self.resize(1180, 820)
+        self.setMinimumSize(1100, 760)
         self.app_settings = QSettings("PERSIST", "PERSIST")
         self.project_path = None
         self.project_dirty = False
+        self._base_output_filename = None
+        self._last_active_filename_display = None
         self.theme = "Dark+"
         self.build_menu_bar()
         self.worker = None
@@ -51,12 +216,21 @@ class MainWindow(QMainWindow):
         self.active_batch_run = False
         self.active_trace_label = ""
         self.active_trace_color_index = 0
+        self._sample_count = 0
+        self._power_sum = 0.0
+        self._power_min = None
+        self._power_max = None
+        self._last_graph_scale = None
+        self.graph_update_timer = QTimer(self)
+        self.graph_update_timer.setSingleShot(True)
+        self.graph_update_timer.setInterval(self.GRAPH_UPDATE_INTERVAL_MS)
+        self.graph_update_timer.timeout.connect(self.redraw_graph)
 
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
 
         # Header
         header = QHBoxLayout()
@@ -158,10 +332,12 @@ class MainWindow(QMainWindow):
         graph_toolbar.addWidget(self.follow_live)
         graph_layout.addLayout(graph_toolbar)
 
-        self.graph = pg.PlotWidget()
+        self.time_axis = ElapsedTimeAxis(orientation="bottom")
+        self.graph = pg.PlotWidget(axisItems={"bottom": self.time_axis})
         self.graph.setBackground("#171a20")
         self.graph.showGrid(x=True, y=True, alpha=0.25)
         self.update_axis_labels("W")
+        self.graph.getViewBox().sigXRangeChanged.connect(self.update_time_axis_unit)
         self.graph.getPlotItem().getAxis("left").setStyle(tickTextOffset=9)
         self.graph.getPlotItem().getAxis("bottom").setStyle(tickTextOffset=9)
         self.graph.getPlotItem().layout.setContentsMargins(18, 10, 18, 14)
@@ -210,13 +386,19 @@ class MainWindow(QMainWindow):
         self.cycle_progress.setRange(0, 100)
         self.cycle_progress.setValue(0)
         self.cycle_progress.setFormat("%p%")
+        progress_row = QHBoxLayout()
+        progress_column = QVBoxLayout()
+        progress_column.addWidget(self.cycle_progress_label)
+        progress_column.addWidget(self.cycle_progress)
+        progress_row.addLayout(progress_column, 1)
+        self.rotation_indicator = RotationIndicator()
+        progress_row.addWidget(self.rotation_indicator, 0, Qt.AlignmentFlag.AlignCenter)
         run_layout.addWidget(QLabel("Acquisition"))
         run_layout.addWidget(self.run_mode_summary)
-        run_layout.addSpacing(8)
+        run_layout.addSpacing(4)
         run_layout.addWidget(QLabel("Batch progress"))
-        run_layout.addWidget(self.cycle_progress_label)
-        run_layout.addWidget(self.cycle_progress)
-        run_layout.addSpacing(12)
+        run_layout.addLayout(progress_row)
+        run_layout.addSpacing(6)
 
         self.start_button = QPushButton("Start experiment")
         self.start_button.setMinimumHeight(42)
@@ -231,12 +413,13 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.stop_button)
         run_layout.addWidget(self.clear_button)
         run_layout.addStretch()
-        side.addWidget(run_box, 2)
+        run_box.setMaximumHeight(430)
+        side.addWidget(run_box, 0)
 
         hardware_box = QGroupBox("CONNECTED HARDWARE")
         hardware_layout = QVBoxLayout(hardware_box)
-        hardware_layout.setContentsMargins(10, 10, 10, 10)
-        hardware_layout.setSpacing(5)
+        hardware_layout.setContentsMargins(14, 12, 14, 12)
+        hardware_layout.setSpacing(9)
 
         self.ophir_status = QLabel("Ophir Centauri: Not checked")
         self.arduino_status = QLabel("Rotation controller: Disconnected")
@@ -245,13 +428,16 @@ class MainWindow(QMainWindow):
             self.ophir_status, self.arduino_status, self.controller_status
         ):
             status_label.setWordWrap(True)
-            status_label.setStyleSheet("padding: 3px 5px;")
+            status_label.setStyleSheet("padding: 7px 10px; border-radius: 4px;")
             hardware_layout.addWidget(status_label)
 
         # Keep the serial-port selectors compact and in the same flat layout
         # used by the original hardware panel (no nested device cards).
         rotation_port_row = QHBoxLayout()
-        rotation_port_row.addWidget(QLabel("Rotation COM port"))
+        rotation_port_row.setSpacing(8)
+        rotation_label = QLabel("Rotation COM port")
+        rotation_label.setMinimumWidth(132)
+        rotation_port_row.addWidget(rotation_label)
         self.rotation_port = QComboBox()
         self.rotation_port.setEditable(True)
         self.rotation_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -259,14 +445,18 @@ class MainWindow(QMainWindow):
             "Serial port for the rotation Arduino (9600 baud, 8-N-1)."
         )
         self.refresh_rotation_ports_button = QPushButton("Refresh")
-        self.refresh_rotation_ports_button.setMaximumWidth(76)
+        self.refresh_rotation_ports_button.setMinimumWidth(84)
+        self.refresh_rotation_ports_button.setMaximumWidth(96)
         self.refresh_rotation_ports_button.clicked.connect(self.refresh_rotation_ports)
         rotation_port_row.addWidget(self.rotation_port, 1)
         rotation_port_row.addWidget(self.refresh_rotation_ports_button)
         hardware_layout.addLayout(rotation_port_row)
 
         xray_port_row = QHBoxLayout()
-        xray_port_row.addWidget(QLabel("X-ray relay COM port"))
+        xray_port_row.setSpacing(8)
+        xray_label = QLabel("X-ray relay COM port")
+        xray_label.setMinimumWidth(132)
+        xray_port_row.addWidget(xray_label)
         self.xray_port = QComboBox()
         self.xray_port.setEditable(True)
         self.xray_port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -274,13 +464,15 @@ class MainWindow(QMainWindow):
             "Separate serial port for the X-ray relay Arduino (9600 baud, 8-N-1)."
         )
         self.refresh_xray_ports_button = QPushButton("Refresh")
-        self.refresh_xray_ports_button.setMaximumWidth(76)
+        self.refresh_xray_ports_button.setMinimumWidth(84)
+        self.refresh_xray_ports_button.setMaximumWidth(96)
         self.refresh_xray_ports_button.clicked.connect(self.refresh_xray_ports)
         xray_port_row.addWidget(self.xray_port, 1)
         xray_port_row.addWidget(self.refresh_xray_ports_button)
         hardware_layout.addLayout(xray_port_row)
 
         xray_connection_row = QHBoxLayout()
+        xray_connection_row.setSpacing(8)
         self.xray_connect_button = QPushButton("Connect X-ray relay")
         self.xray_disconnect_button = QPushButton("Disconnect")
         self.xray_disconnect_button.setEnabled(False)
@@ -290,27 +482,52 @@ class MainWindow(QMainWindow):
         xray_connection_row.addWidget(self.xray_disconnect_button)
         hardware_layout.addLayout(xray_connection_row)
 
-        side.addWidget(hardware_box, 1)
-        side.addStretch()
+        hardware_box.setMaximumHeight(390)
+        side.addWidget(hardware_box, 0)
+        side.addStretch(1)
         overview.addLayout(side, 1)
         root.addLayout(overview, 1)
 
         # Settings are kept out of the live overview.
         self.tabs = QTabWidget()
-        self.tabs.setMinimumHeight(205)
-        self.tabs.setMaximumHeight(270)
+        self.tabs.setMinimumHeight(270)
+        self.tabs.setMaximumHeight(320)
         self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         root.addWidget(self.tabs, 0)
 
         acquisition_tab = QWidget()
         acquisition_grid = QGridLayout(acquisition_tab)
+        acquisition_grid.setContentsMargins(14, 12, 14, 12)
+        acquisition_grid.setHorizontalSpacing(14)
+        acquisition_grid.setVerticalSpacing(8)
+        acquisition_grid.setColumnStretch(0, 0)
+        acquisition_grid.setColumnStretch(1, 1)
+        acquisition_grid.setColumnStretch(2, 0)
+        acquisition_grid.setColumnStretch(3, 1)
         self.mode = QComboBox()
-        self.mode.addItems(["Timed", "Continuous"])
+        self.mode.addItems(["Timed", "Continuous", "Limit"])
+        self.mode.setMaximumWidth(420)
         self.duration = QDoubleSpinBox()
+        self.duration.setMaximumWidth(420)
         self.duration.setRange(0.1, 86400)
         self.duration.setValue(60)
         self.duration.setSuffix(" s")
+        self.duration_label = QLabel("Measurement duration")
+        self.limit_label = QLabel("Power limit")
+        self.limit_direction_label = QLabel("Stop when power is")
+        self.limit_value = QDoubleSpinBox()
+        self.limit_value.setDecimals(3)
+        self.limit_value.setRange(0.001, 1e15)
+        self.limit_value.setValue(1.0)
+        self.limit_value.setMaximumWidth(420)
+        self.limit_unit = QComboBox()
+        self.limit_unit.addItems(["pW", "nW", "\u00b5W", "mW", "W"])
+        self.limit_unit.setCurrentText("nW")
+        self.limit_direction = QComboBox()
+        self.limit_direction.addItems(["Above", "Below"])
+        self.limit_direction.setMaximumWidth(420)
         self.irradiation_duration = QDoubleSpinBox()
+        self.irradiation_duration.setMaximumWidth(420)
         self.irradiation_duration.setRange(0.1, 86400)
         self.irradiation_duration.setValue(5.0)
         self.irradiation_duration.setSuffix(" s")
@@ -320,19 +537,31 @@ class MainWindow(QMainWindow):
         )
         self.batch_enabled = QComboBox()
         self.batch_enabled.addItems(["Single measurement", "Batch"])
+        self.batch_enabled.setMaximumWidth(420)
         self.cycle_count = QDoubleSpinBox()
+        self.cycle_count.setMaximumWidth(420)
         self.cycle_count.setDecimals(0)
         self.cycle_count.setRange(1, 10000)
         self.cycle_count.setValue(10)
         self.average_step = QDoubleSpinBox()
+        self.average_step.setMaximumWidth(420)
         self.average_step.setRange(0.1, 100)
         self.average_step.setValue(1.0)
         self.average_step.setSuffix(" ms")
 
         acquisition_grid.addWidget(QLabel("Acquisition mode"), 0, 0)
         acquisition_grid.addWidget(self.mode, 0, 1)
-        acquisition_grid.addWidget(QLabel("Measurement duration"), 0, 2)
+        acquisition_grid.addWidget(self.duration_label, 0, 2)
         acquisition_grid.addWidget(self.duration, 0, 3)
+        acquisition_grid.addWidget(self.limit_label, 1, 2)
+        limit_input = QWidget()
+        limit_input_layout = QHBoxLayout(limit_input)
+        limit_input_layout.setContentsMargins(0, 0, 0, 0)
+        limit_input_layout.setSpacing(8)
+        limit_input_layout.addWidget(self.limit_value, 1)
+        limit_input_layout.addWidget(self.limit_unit)
+        limit_input.setMaximumWidth(520)
+        acquisition_grid.addWidget(limit_input, 1, 3)
         acquisition_grid.addWidget(QLabel("Irradiation duration"), 1, 0)
         acquisition_grid.addWidget(self.irradiation_duration, 1, 1)
         acquisition_grid.addWidget(QLabel("Run type"), 2, 0)
@@ -341,6 +570,8 @@ class MainWindow(QMainWindow):
         acquisition_grid.addWidget(self.cycle_count, 2, 3)
         acquisition_grid.addWidget(QLabel("Average time step"), 3, 0)
         acquisition_grid.addWidget(self.average_step, 3, 1)
+        acquisition_grid.addWidget(self.limit_direction_label, 3, 2)
+        acquisition_grid.addWidget(self.limit_direction, 3, 3)
 
         # These are acquisition behaviour options, not hardware connection settings.
         self.xray_cycle_enabled = QCheckBox("Control X-ray relay during cycles")
@@ -372,6 +603,9 @@ class MainWindow(QMainWindow):
 
         sensor_tab = QWidget()
         sensor_grid = QGridLayout(sensor_tab)
+        sensor_grid.setContentsMargins(14, 12, 14, 12)
+        sensor_grid.setHorizontalSpacing(14)
+        sensor_grid.setVerticalSpacing(8)
         self.filter_setting = QComboBox()
         self.filter_setting.addItems(["OUT", "IN"])
         self.filter_setting.setCurrentText("OUT")
@@ -399,6 +633,9 @@ class MainWindow(QMainWindow):
 
         data_tab = QWidget()
         data_grid = QGridLayout(data_tab)
+        data_grid.setContentsMargins(14, 12, 14, 12)
+        data_grid.setHorizontalSpacing(12)
+        data_grid.setVerticalSpacing(8)
         default_csv = Path.cwd() / (
             "PERSIST_measurement_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv"
         )
@@ -420,6 +657,9 @@ class MainWindow(QMainWindow):
 
         display_tab = QWidget()
         display_grid = QGridLayout(display_tab)
+        display_grid.setContentsMargins(14, 12, 14, 12)
+        display_grid.setHorizontalSpacing(14)
+        display_grid.setVerticalSpacing(8)
         self.window = QDoubleSpinBox()
         self.window.setRange(1, 86400)
         self.window.setValue(60)
@@ -778,6 +1018,9 @@ class MainWindow(QMainWindow):
         return {
             "mode": self.mode.currentText(),
             "duration": self.duration.value(),
+            "limit_value": self.limit_value.value(),
+            "limit_unit": self.limit_unit.currentText(),
+            "limit_direction": self.limit_direction.currentText(),
             "irradiation_duration": self.irradiation_duration.value(),
             "batch_enabled": self.batch_enabled.currentText(),
             "cycle_count": self.cycle_count.value(),
@@ -795,12 +1038,15 @@ class MainWindow(QMainWindow):
             "batch_enabled": self.batch_enabled.setCurrentText,
             "filter_setting": self.filter_setting.setCurrentText,
             "wavelength_setting": self.wavelength_setting.setCurrentText,
+            "limit_unit": self.limit_unit.setCurrentText,
+            "limit_direction": self.limit_direction.setCurrentText,
         }
         for key, setter in widgets.items():
             if values.get(key) is not None:
                 setter(str(values[key]))
         numeric = {
             "duration": self.duration.setValue,
+            "limit_value": self.limit_value.setValue,
             "irradiation_duration": self.irradiation_duration.setValue,
             "cycle_count": self.cycle_count.setValue,
             "average_step": self.average_step.setValue,
@@ -818,7 +1064,15 @@ class MainWindow(QMainWindow):
         self.theme = q.value("appearance/theme", self.theme, type=str)
         self.rotation_port.setCurrentText(q.value("hardware/rotation_port", "", type=str))
         self.xray_port.setCurrentText(q.value("hardware/xray_port", "", type=str))
-        self.filename.setText(q.value("data/last_csv_path", self.filename.text(), type=str))
+        base_filename = q.value("data/base_csv_path", "", type=str)
+        if not base_filename:
+            # Migrate the older preference key. New versions save the unprefixed
+            # base separately from the per-run filename shown in the UI.
+            base_filename = q.value(
+                "data/last_csv_path", self.filename.text(), type=str
+            )
+        self._base_output_filename = base_filename
+        self.filename.setText(base_filename)
         self.restoreGeometry(q.value("window/geometry", b""))
         self.follow_live.setChecked(q.value("display/follow_live", True, type=bool))
         self.cursor_enabled.setChecked(q.value("display/cursor", False, type=bool))
@@ -831,7 +1085,16 @@ class MainWindow(QMainWindow):
         q.setValue("appearance/theme", self.theme)
         q.setValue("hardware/rotation_port", self.rotation_port.currentText())
         q.setValue("hardware/xray_port", self.xray_port.currentText())
-        q.setValue("data/last_csv_path", self.filename.text())
+        displayed_filename = self.filename.text().strip()
+        active_path = self._last_active_filename_display
+        if active_path and displayed_filename == active_path:
+            base_filename = self._base_output_filename or displayed_filename
+        else:
+            base_filename = displayed_filename or self._base_output_filename or ""
+        self._base_output_filename = base_filename
+        q.setValue("data/base_csv_path", base_filename)
+        # Keep the older key useful for downgrades; it now contains the base.
+        q.setValue("data/last_csv_path", base_filename)
         q.setValue("window/geometry", self.saveGeometry())
         q.setValue("display/follow_live", self.follow_live.isChecked())
         q.setValue("display/cursor", self.cursor_enabled.isChecked())
@@ -868,7 +1131,7 @@ class MainWindow(QMainWindow):
             self.clear()
             self.project_path = Path(path)
             for record in records:
-                plot = self.graph.plot(record["x"], record["y"], pen=pg.mkPen(self._trace_palette()[len(self.graph_traces) % len(self._trace_palette())], width=2), name=record["label"])
+                plot = self.graph.plot([], [], pen=pg.mkPen(self._trace_palette()[len(self.graph_traces) % len(self._trace_palette())], width=2), name=record["label"])
                 self.graph_traces.append({"plot": plot, "x": record["x"], "y": record["y"], "label": record["label"], "color_index": len(self.graph_traces)})
             project_settings = ProjectManager.load_settings(path)
             if project_settings:
@@ -943,14 +1206,21 @@ class MainWindow(QMainWindow):
 
     def update_mode(self):
         timed_mode = self.mode.currentText() == "Timed"
+        limit_mode = self.mode.currentText() == "Limit"
         batch_mode = self.batch_enabled.currentText() == "Batch"
         self.duration.setEnabled(timed_mode)
+        self.duration_label.setEnabled(timed_mode)
+        self.limit_label.setEnabled(limit_mode)
+        self.limit_direction_label.setEnabled(limit_mode)
+        self.limit_value.setEnabled(limit_mode)
+        self.limit_unit.setEnabled(limit_mode)
+        self.limit_direction.setEnabled(limit_mode)
         self.cycle_count.setEnabled(batch_mode)
         self.average_step.setEnabled(batch_mode and timed_mode)
         if batch_mode and not timed_mode:
             self.run_mode_summary.setText("Continuous batch (not supported)")
         else:
-            mode_text = "Timed" if timed_mode else "Continuous"
+            mode_text = "Timed" if timed_mode else ("Limit" if limit_mode else "Continuous")
             run_text = "batch" if batch_mode else "single"
             self.run_mode_summary.setText(f"{mode_text} · {run_text}")
         # Batch averaging currently requires a finite cycle duration.
@@ -998,7 +1268,7 @@ class MainWindow(QMainWindow):
         displayed_filename = self.filename.text().strip()
         previous_active_path = getattr(self, "_last_active_filename_display", None)
         if previous_active_path and displayed_filename == previous_active_path:
-            requested = self._base_output_filename
+            requested = self._base_output_filename or displayed_filename
         else:
             requested = displayed_filename
             self._base_output_filename = requested
@@ -1076,6 +1346,10 @@ class MainWindow(QMainWindow):
         self.t0 = time.monotonic()
 
         selected_mode = self.mode.currentText()
+        worker_mode = "Threshold" if selected_mode == "Limit" else selected_mode
+        limit_scale = {"pW": 1e-12, "nW": 1e-9, "\u00b5W": 1e-6,
+                       "mW": 1e-3, "W": 1.0}[self.limit_unit.currentText()]
+        limit_watts = self.limit_value.value() * limit_scale
         selected_rotation_port = self.rotation_port.currentData()
         visible_rotation_port = self.rotation_port.currentText().strip()
         if (not selected_rotation_port
@@ -1083,10 +1357,10 @@ class MainWindow(QMainWindow):
             selected_rotation_port = visible_rotation_port.split(" — ", 1)[0].strip()
         self.worker = OphirWorker(
             str(active_path),
-            selected_mode,
+            worker_mode,
             self.duration.value(),
-            0.0,                         # Threshold mode removed from the UI.
-            "Above",
+            limit_watts * 1000.0,        # Worker threshold input is milliwatts.
+            self.limit_direction.currentText(),
             self.filter_setting.currentText(),
             self.wavelength_setting.currentText(),
             batch_enabled=batch,
@@ -1101,12 +1375,13 @@ class MainWindow(QMainWindow):
             xray_inhibit=self.xray_inhibit_enabled.isChecked(),
             rotation_log_callback=lambda payload: self.log_serial_command("Rotation Arduino", "TX", payload)
         )
-        self.worker.sample.connect(self.on_sample)
+        self.worker.samples.connect(self.on_samples)
         self.worker.cycle_started.connect(self.on_cycle_started)
         self.worker.wavelength_options.connect(self.update_wavelength_options)
         self.worker.average_curve.connect(self.update_average_curve)
         self.worker.status.connect(self.status.setText)
-        self.worker.rotation_status.connect(self.arduino_status.setText)
+        self.rotation_indicator.set_unknown()
+        self.worker.rotation_status.connect(self.on_rotation_status)
         self.worker.error.connect(
             lambda msg: QMessageBox.critical(self, "PERSIST — Hardware error", msg)
         )
@@ -1146,6 +1421,10 @@ class MainWindow(QMainWindow):
         self.current_cycle_total = total_cycles
         self.x.clear()
         self.y.clear()
+        self._sample_count = 0
+        self._power_sum = 0.0
+        self._power_min = None
+        self._power_max = None
         if self.active_trace is not None:
             self.active_trace.setData([], [])
         self.cycle_progress_label.setText(
@@ -1154,6 +1433,19 @@ class MainWindow(QMainWindow):
         self.cycle_progress.setValue(
             int((cycle_number - 1) / max(total_cycles, 1) * 100)
         )
+
+    @Slot(str)
+    def on_rotation_status(self, message):
+        self.arduino_status.setText(message)
+        normalized = message.lower()
+        if "moving to source position" in normalized:
+            self.rotation_indicator.move_to("source")
+        elif "moving to detector position" in normalized:
+            self.rotation_indicator.move_to("detector")
+        elif "detector position commanded" in normalized:
+            self.rotation_indicator.set_commanded_position("detector")
+        elif "disconnected" in normalized:
+            self.rotation_indicator.stop_motion()
 
     def _trace_palette(self):
         """Return a theme-appropriate palette with clearly separated hues."""
@@ -1194,6 +1486,7 @@ class MainWindow(QMainWindow):
         self.active_trace_label = legend_label
         self.active_trace = self.curve
         self.active_average_trace = self.average_curve_plot
+        self._last_graph_scale = None
 
     def _unique_trace_label(self, label):
         existing = {trace.get("label", "") for trace in self.graph_traces}
@@ -1213,31 +1506,43 @@ class MainWindow(QMainWindow):
             pass
         self.graph.removeItem(item)
 
+    def request_graph_redraw(self):
+        """Schedule at most one graph refresh per display interval."""
+        if not self.graph_update_timer.isActive():
+            self.graph_update_timer.start()
+
     def redraw_graph(self, latest_watts=None):
-        reference_values = []
+        # Prefer the active run when choosing units; archived traces must not
+        # override the live detector's scale.
+        reference = latest_watts
         if self.y:
-            reference_values.append(self.y[-1])
-        if self.average_y:
+            reference = self.y[-1]
+        elif self.average_y:
             finite_average = [
                 value for value in self.average_y
-                if isinstance(value, (int, float)) and value == value
+                if isinstance(value, (int, float)) and math.isfinite(value)
             ]
             if finite_average:
-                reference_values.append(finite_average[-1])
-        if latest_watts is not None:
-            reference_values.append(latest_watts)
-        for trace in self.graph_traces:
-            if trace["y"]:
-                reference_values.append(trace["y"][-1])
-        reference = reference_values[-1] if reference_values else 0.0
+                reference = finite_average[-1]
+        if reference is None:
+            for trace in reversed(self.graph_traces):
+                if trace["y"]:
+                    reference = trace["y"][-1]
+                    break
+        if reference is None:
+            reference = 0.0
         _, unit, scale = format_power(reference)
         self.current_power_unit = unit
 
         # Re-scale all retained traces together so a new measurement with a
         # different magnitude never leaves older traces in the wrong unit.
-        for trace in self.graph_traces:
-            tx, ty = self._graph_values(trace["x"], trace["y"], scale)
-            trace["plot"].setData(tx, ty)
+        # Completed traces are static. Re-scale them only when the display unit
+        # changes; live acquisition must not repeatedly redraw old measurements.
+        if scale != self._last_graph_scale:
+            for trace in self.graph_traces:
+                tx, ty = self._graph_values(trace["x"], trace["y"], scale)
+                trace["plot"].setData(tx, ty)
+            self._last_graph_scale = scale
 
         if self.x and self.active_trace is not None:
             gx, gy = self._graph_values(self.x, self.y, scale)
@@ -1263,18 +1568,39 @@ class MainWindow(QMainWindow):
         self.update_axis_labels(unit)
 
     def _graph_values(self, x_values, y_values, scale=1.0):
-        """Prepare graph data, excluding non-positive values in log mode."""
-        if self.log_scale_enabled.isChecked():
-            pairs = [
-                (float(x), float(y) * scale)
-                for x, y in zip(x_values, y_values)
-                if isinstance(x, (int, float)) and isinstance(y, (int, float))
-                and x > 0 and y > 0
-            ]
-            if not pairs:
-                return [], []
+        """Return a bounded min/max envelope for plotting, retaining raw data elsewhere."""
+        log_mode = self.log_scale_enabled.isChecked()
+        pairs = []
+        for x, y in zip(x_values, y_values):
+            try:
+                x, y = float(x), float(y) * scale
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            if log_mode and (x <= 0 or y <= 0):
+                continue
+            pairs.append((x, y))
+
+        count = len(pairs)
+        if count <= self.MAX_GRAPH_POINTS:
             return [p[0] for p in pairs], [p[1] for p in pairs]
-        return list(x_values), [value * scale for value in y_values]
+
+        # Keep each bucket's low and high readings in time order. This limits
+        # drawing work while preserving narrow peaks and dips in the display.
+        bucket_count = max(1, self.MAX_GRAPH_POINTS // 2)
+        result = []
+        for bucket_index in range(bucket_count):
+            start = bucket_index * count // bucket_count
+            end = (bucket_index + 1) * count // bucket_count
+            bucket = pairs[start:end]
+            if not bucket:
+                continue
+            low_index = min(range(len(bucket)), key=lambda i: bucket[i][1])
+            high_index = max(range(len(bucket)), key=lambda i: bucket[i][1])
+            for index in sorted({low_index, high_index}):
+                result.append(bucket[index])
+        return [p[0] for p in result], [p[1] for p in result]
 
     def set_graph_log_scale(self, enabled):
         """Switch both graph axes between linear and logarithmic scales."""
@@ -1286,6 +1612,7 @@ class MainWindow(QMainWindow):
         if enabled:
             self.follow_live.setChecked(False)
             self.box_zoom_button.setChecked(False)
+        self._last_graph_scale = None
         self.redraw_graph()
         plot_item.enableAutoRange()
         plot_item.autoRange(padding=0.05)
@@ -1383,6 +1710,13 @@ class MainWindow(QMainWindow):
         if enabled:
             self.reset_graph_view()
 
+    def update_time_axis_unit(self, *_args):
+        """Choose a human time unit from the currently visible X range."""
+        x_range = self.graph.getViewBox().viewRange()[0]
+        visible_span = abs(x_range[1] - x_range[0])
+        if self.time_axis.set_display_unit(visible_span):
+            self.update_axis_labels(self.current_power_unit)
+
     def update_axis_labels(self, power_unit):
         # Larger, accent-coloured labels with extra separation from tick labels.
         theme_colors = {
@@ -1396,47 +1730,55 @@ class MainWindow(QMainWindow):
         label_style = {"font-size": "12pt", "color": accent}
         log_mode = getattr(self, "log_scale_enabled", None)
         is_log = bool(log_mode and log_mode.isChecked())
-        self.graph.setLabel(
-            "left", "Optical power (log₁₀)" if is_log else "Optical power",
-            units=power_unit, **label_style
+        power_label = (
+            f"Optical power ({power_unit}, log₁₀)" if is_log
+            else f"Optical power ({power_unit})"
         )
         self.graph.setLabel(
-            "bottom", "Elapsed time (log₁₀)" if is_log else "Elapsed time",
-            units="s", **label_style
+            "left", power_label, units="", siPrefixEnableRanges=(),
+            **label_style
+        )
+        self.graph.setLabel(
+            "bottom", f"Elapsed time ({self.time_axis.display_unit})",
+            **label_style
         )
 
     @Slot(list, list)
     def update_average_curve(self, times, values):
         self.average_x = list(times)
         self.average_y = list(values)
-        self.redraw_graph()
+        self.request_graph_redraw()
 
     def stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.status.setText("Stopping…")
 
-    @Slot(float, float, int, float)
-    def on_sample(self, watts, timestamp, status_code, elapsed):
-        self.x.append(elapsed)
-        self.y.append(watts)
+    @Slot(list)
+    def on_samples(self, samples):
+        if not samples:
+            return
+        for watts, _timestamp, _status_code, elapsed in samples:
+            self.x.append(elapsed)
+            self.y.append(watts)
+            self._sample_count += 1
+            self._power_sum += watts
+            self._power_min = watts if self._power_min is None else min(self._power_min, watts)
+            self._power_max = watts if self._power_max is None else max(self._power_max, watts)
 
+        watts = samples[-1][0]
         display_value, unit, scale = format_power(watts)
         self.readout.setText(f"{display_value:.7g}")
         self.readout_unit.setText(unit)
-        self.redraw_graph(watts)
-
-        displayed_values = [value * scale for value in self.y]
-        if displayed_values:
-            self.samples.setText(str(len(displayed_values)))
-            self.avg.setText(
-                f"{sum(displayed_values) / len(displayed_values):.7g} {unit}"
-            )
-            self.minimum.setText(f"{min(displayed_values):.7g} {unit}")
-            self.maximum.setText(f"{max(displayed_values):.7g} {unit}")
+        self.samples.setText(str(self._sample_count))
+        self.avg.setText(f"{self._power_sum / self._sample_count * scale:.7g} {unit}")
+        self.minimum.setText(f"{self._power_min * scale:.7g} {unit}")
+        self.maximum.setText(f"{self._power_max * scale:.7g} {unit}")
+        self.request_graph_redraw()
 
     @Slot()
     def done(self):
+        self.graph_update_timer.stop()
         # Freeze only the result appropriate to this run: a single trace for a
         # single measurement, or the batch mean for a batch acquisition.
         if self.active_batch_run:
@@ -1485,6 +1827,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.cycle_progress_label.setText("Acquisition finished")
+        self._last_graph_scale = None
         self.redraw_graph()
 
     def clear(self):
@@ -1496,6 +1839,11 @@ class MainWindow(QMainWindow):
         self.y.clear()
         self.average_x.clear()
         self.average_y.clear()
+        self._sample_count = 0
+        self._power_sum = 0.0
+        self._power_min = None
+        self._power_max = None
+        self._last_graph_scale = None
         running = self.worker is not None and self.worker.isRunning()
         if running:
             # Keep the current run visible and let it continue from a clean slate.

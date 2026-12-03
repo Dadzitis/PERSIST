@@ -101,7 +101,8 @@ def stylesheet_for(theme_name):
         QWidget {{
             background-color: {c['window']};
             color: {c['text']};
-            font-size: 10pt;
+            font-family: "Segoe UI", "Arial", sans-serif;
+            font-size: 11pt;
         }}
         QMainWindow, QDialog {{ background-color: {c['window']}; }}
         QMenuBar {{
@@ -120,35 +121,58 @@ def stylesheet_for(theme_name):
         QGroupBox {{
             background: {c['panel']};
             border: 1px solid {c['border']};
-            border-radius: 7px;
+            border-radius: 8px;
             margin-top: 10px;
-            padding: 8px;
+            padding: 6px;
             font-weight: 600;
         }}
         QGroupBox::title {{
             subcontrol-origin: margin;
             left: 10px;
-            padding: 0 4px;
+            padding: 2px 6px;
+        }}
+        QLabel {{
+            padding: 2px 7px;
         }}
         QLineEdit, QComboBox, QDoubleSpinBox {{
             background: {c['input']};
             color: {c['text']};
             border: 1px solid {c['border']};
-            border-radius: 4px;
-            padding: 5px;
+            border-radius: 5px;
+            padding: 3px 9px;
+            min-height: 28px;
+        }}
+        QComboBox::drop-down {{
+            width: 26px;
+            border-left: 1px solid {c['border']};
+        }}
+        QComboBox QAbstractItemView {{
+            padding: 4px;
+            selection-background-color: {c['selection']};
+        }}
+        QComboBox QAbstractItemView::item {{
+            min-height: 28px;
+            padding: 5px 8px;
         }}
         QPushButton {{
             background: {c['panel_alt']};
             color: {c['text']};
             border: 1px solid {c['border']};
-            border-radius: 5px;
-            padding: 7px 10px;
+            border-radius: 6px;
+            padding: 5px 12px;
+            min-height: 32px;
+            text-align: center;
         }}
         QPushButton:hover {{
             border-color: {c['accent']};
             background: {c['selection']};
         }}
         QPushButton:disabled {{ color: {c['muted']}; }}
+        QCheckBox {{
+            spacing: 9px;
+            padding: 2px 7px;
+            min-height: 24px;
+        }}
         QTabWidget::pane {{
             border: 1px solid {c['border']};
             border-radius: 5px;
@@ -170,6 +194,7 @@ def stylesheet_for(theme_name):
             border-radius: 4px;
             text-align: center;
             background: {c['input']};
+            min-height: 24px;
         }}
         QProgressBar::chunk {{
             background: {c['current']};

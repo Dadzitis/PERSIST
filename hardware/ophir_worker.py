@@ -19,7 +19,7 @@ else:
 
 
 class OphirWorker(QThread):
-    sample = Signal(float, float, int, float)
+    samples = Signal(list)
     cycle_started = Signal(int, int)
     status = Signal(str)
     error = Signal(str)
@@ -97,6 +97,7 @@ class OphirWorker(QThread):
         initialized = False
         rotation = None
         count = 0
+        limit_hit = False
         try:
             pythoncom.CoInitialize()
             initialized = True
@@ -302,6 +303,7 @@ class OphirWorker(QThread):
                         timestamps = batch[1] if len(batch) > 1 else []
                         statuses = batch[2] if len(batch) > 2 else []
 
+                        display_batch = []
                         for i, raw in enumerate(values):
                             watts = float(raw)
                             ophir_timestamp = (
@@ -319,9 +321,23 @@ class OphirWorker(QThread):
                                 computer_time, f"{elapsed:.6f}", f"{watts:.12g}"
                             ])
                             cycle_samples.append((elapsed, watts))
-                            self.sample.emit(
-                                watts, ophir_timestamp, status_code, elapsed
+                            display_batch.append(
+                                (watts, ophir_timestamp, status_code, elapsed)
                             )
+                            if self.mode == "Threshold":
+                                crossed = (
+                                    watts >= self.threshold_w
+                                    if self.direction == "Above"
+                                    else watts <= self.threshold_w
+                                )
+                                if crossed:
+                                    limit_hit = True
+                                    break
+
+                        # Keep the GUI event queue bounded under high-rate
+                        # acquisition while CSV writing still retains every sample.
+                        if display_batch:
+                            self.samples.emit(display_batch)
 
                         if values:
                             file.flush()
@@ -329,15 +345,8 @@ class OphirWorker(QThread):
                         elapsed = time.monotonic() - cycle_t0
                         if self.mode == "Timed" and elapsed >= self.duration:
                             break
-                        if self.mode == "Threshold":
-                            hit = any(
-                                (float(v) >= self.threshold_w
-                                 if self.direction == "Above"
-                                 else float(v) <= self.threshold_w)
-                                for v in values
-                            )
-                            if hit:
-                                break
+                        if self.mode == "Threshold" and limit_hit:
+                            break
 
                 if started and handle is not None:
                     ophir.StopStream(handle, 0)
@@ -398,9 +407,17 @@ class OphirWorker(QThread):
                     f"Average: {average_path}"
                 )
             else:
-                self.reason.emit(
-                    f"Measurement finished. {len(cycle_samples)} samples saved."
-                )
+                if limit_hit:
+                    limit_value, limit_unit, _ = format_power(self.threshold_w)
+                    self.reason.emit(
+                        f"Power limit reached: {self.direction.lower()} "
+                        f"{limit_value:.6g} {limit_unit}. "
+                        f"{len(cycle_samples)} samples saved."
+                    )
+                else:
+                    self.reason.emit(
+                        f"Measurement finished. {len(cycle_samples)} samples saved."
+                    )
 
         except PermissionError as exc:
             self.error.emit(

@@ -43,7 +43,7 @@ def format_power(watts):
     if magnitude >= 1e-3:
         return watts * 1e3, "mW", 1e3
     if magnitude >= 1e-6:
-        return watts * 1e6, "µW", 1e6
+        return watts * 1e6, "\N{MICRO SIGN}W", 1e6
     if magnitude >= 1e-9:
         return watts * 1e9, "nW", 1e9
     return watts * 1e12, "pW", 1e12
