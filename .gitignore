@@ -24,7 +24,6 @@ Thumbs.db
 .env
 .env.*
 secrets.h
-
 # Project files
 *.per
 *.per-shm

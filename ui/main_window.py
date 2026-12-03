@@ -7,7 +7,7 @@ from pathlib import Path
 from datetime import datetime
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Slot, Signal
+from PySide6.QtCore import Qt, Slot, Signal, QSettings
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
     QDoubleSpinBox, QLineEdit, QFileDialog, QHBoxLayout, QVBoxLayout,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from data.csv_utils import make_unique_csv_path, prepare_csv_file, format_power
+from data.project_manager import ProjectManager
 from hardware.ophir_worker import OphirWorker
 from hardware.xray_relay import XRayRelayController
 from ui.preferences import PreferencesDialog
@@ -29,6 +30,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("PERSIST")
         self.resize(1180, 820)
+        self.app_settings = QSettings("PERSIST", "PERSIST")
+        self.project_path = None
+        self.project_dirty = False
         self.theme = "Dark+"
         self.build_menu_bar()
         self.worker = None
@@ -138,6 +142,10 @@ class MainWindow(QMainWindow):
         )
         self.cursor_readout = QLabel("t: —    P: —")
         self.cursor_readout.setMinimumWidth(150)
+        self.log_scale_enabled = QCheckBox("Log X/Y")
+        self.log_scale_enabled.setToolTip(
+            "Use logarithmic scales on both axes. Only positive time and power values are shown."
+        )
         graph_toolbar.addWidget(self.fit_graph_button)
         graph_toolbar.addWidget(self.reset_graph_button)
         graph_toolbar.addWidget(self.zoom_out_button)
@@ -145,6 +153,7 @@ class MainWindow(QMainWindow):
         graph_toolbar.addWidget(self.box_zoom_button)
         graph_toolbar.addWidget(self.cursor_enabled)
         graph_toolbar.addWidget(self.cursor_readout)
+        graph_toolbar.addWidget(self.log_scale_enabled)
         graph_toolbar.addStretch()
         graph_toolbar.addWidget(self.follow_live)
         graph_layout.addLayout(graph_toolbar)
@@ -186,6 +195,7 @@ class MainWindow(QMainWindow):
         self.follow_live.toggled.connect(self.on_follow_live_changed)
         self.box_zoom_button.toggled.connect(self.set_box_zoom_enabled)
         self.cursor_enabled.toggled.connect(self.set_graph_cursor_enabled)
+        self.log_scale_enabled.toggled.connect(self.set_graph_log_scale)
         self.graph.scene().sigMouseMoved.connect(self.update_graph_cursor)
         left.addWidget(graph_box, 1)
         overview.addLayout(left, 4)
@@ -502,9 +512,38 @@ class MainWindow(QMainWindow):
         self.batch_enabled.currentTextChanged.connect(self.update_mode)
         self.update_mode()
         self.apply_theme(self.theme)
+        self.load_application_settings()
+        for widget, signal_name in (
+            (self.mode, "currentTextChanged"),
+            (self.duration, "valueChanged"),
+            (self.irradiation_duration, "valueChanged"),
+            (self.batch_enabled, "currentTextChanged"),
+            (self.cycle_count, "valueChanged"),
+            (self.average_step, "valueChanged"),
+            (self.xray_cycle_enabled, "toggled"),
+            (self.xray_inhibit_enabled, "toggled"),
+            (self.filter_setting, "currentTextChanged"),
+            (self.wavelength_setting, "currentTextChanged"),
+            (self.window, "valueChanged"),
+        ):
+            getattr(widget, signal_name).connect(self.mark_project_dirty)
+
+    def mark_project_dirty(self, *_args):
+        if self.project_path:
+            self.project_dirty = True
+            self._set_project_title()
 
     def build_menu_bar(self):
         file_menu = self.menuBar().addMenu("&File")
+        self.new_project_action = file_menu.addAction("New Project…")
+        self.new_project_action.triggered.connect(self.new_project)
+        self.open_project_action = file_menu.addAction("Open Project…")
+        self.open_project_action.triggered.connect(self.open_project)
+        self.save_project_action = file_menu.addAction("Save Project")
+        self.save_project_action.triggered.connect(self.save_project)
+        self.save_project_as_action = file_menu.addAction("Save Project As…")
+        self.save_project_as_action.triggered.connect(self.save_project_as)
+        file_menu.addSeparator()
         exit_action = file_menu.addAction("Exit")
         exit_action.triggered.connect(self.close)
 
@@ -735,8 +774,161 @@ class MainWindow(QMainWindow):
         self.controller_status.setText("X-ray relay: Disconnected · OFF command attempted")
         self.xray_connect_button.setEnabled(True)
         self.xray_disconnect_button.setEnabled(False)
+    def _project_settings(self):
+        return {
+            "mode": self.mode.currentText(),
+            "duration": self.duration.value(),
+            "irradiation_duration": self.irradiation_duration.value(),
+            "batch_enabled": self.batch_enabled.currentText(),
+            "cycle_count": self.cycle_count.value(),
+            "average_step": self.average_step.value(),
+            "xray_cycle_enabled": self.xray_cycle_enabled.isChecked(),
+            "xray_inhibit_enabled": self.xray_inhibit_enabled.isChecked(),
+            "filter_setting": self.filter_setting.currentText(),
+            "wavelength_setting": self.wavelength_setting.currentText(),
+            "graph_window": self.window.value(),
+        }
+
+    def _apply_project_settings(self, values):
+        widgets = {
+            "mode": self.mode.setCurrentText,
+            "batch_enabled": self.batch_enabled.setCurrentText,
+            "filter_setting": self.filter_setting.setCurrentText,
+            "wavelength_setting": self.wavelength_setting.setCurrentText,
+        }
+        for key, setter in widgets.items():
+            if values.get(key) is not None:
+                setter(str(values[key]))
+        numeric = {
+            "duration": self.duration.setValue,
+            "irradiation_duration": self.irradiation_duration.setValue,
+            "cycle_count": self.cycle_count.setValue,
+            "average_step": self.average_step.setValue,
+            "graph_window": self.window.setValue,
+        }
+        for key, setter in numeric.items():
+            if key in values:
+                setter(float(values[key]))
+        self.xray_cycle_enabled.setChecked(bool(values.get("xray_cycle_enabled", False)))
+        self.xray_inhibit_enabled.setChecked(bool(values.get("xray_inhibit_enabled", False)))
+        self.update_mode()
+
+    def load_application_settings(self):
+        q = self.app_settings
+        self.theme = q.value("appearance/theme", self.theme, type=str)
+        self.rotation_port.setCurrentText(q.value("hardware/rotation_port", "", type=str))
+        self.xray_port.setCurrentText(q.value("hardware/xray_port", "", type=str))
+        self.filename.setText(q.value("data/last_csv_path", self.filename.text(), type=str))
+        self.restoreGeometry(q.value("window/geometry", b""))
+        self.follow_live.setChecked(q.value("display/follow_live", True, type=bool))
+        self.cursor_enabled.setChecked(q.value("display/cursor", False, type=bool))
+        self.log_scale_enabled.setChecked(q.value("display/log_scale", False, type=bool))
+        self.window.setValue(q.value("display/graph_window", self.window.value(), type=float))
+        self.apply_theme(self.theme)
+
+    def save_application_settings(self):
+        q = self.app_settings
+        q.setValue("appearance/theme", self.theme)
+        q.setValue("hardware/rotation_port", self.rotation_port.currentText())
+        q.setValue("hardware/xray_port", self.xray_port.currentText())
+        q.setValue("data/last_csv_path", self.filename.text())
+        q.setValue("window/geometry", self.saveGeometry())
+        q.setValue("display/follow_live", self.follow_live.isChecked())
+        q.setValue("display/cursor", self.cursor_enabled.isChecked())
+        q.setValue("display/log_scale", self.log_scale_enabled.isChecked())
+        q.setValue("display/graph_window", self.window.value())
+        q.sync()
+
+    def _set_project_title(self):
+        name = self.project_path.name if self.project_path else "No project"
+        dirty = " *" if self.project_dirty else ""
+        self.setWindowTitle(f"PERSIST — {name}{dirty}")
+
+    def new_project(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Create PERSIST project", "", "PERSIST project (*.per)")
+        if not path:
+            return
+        if not path.lower().endswith(".per"):
+            path += ".per"
+        try:
+            ProjectManager.create(path)
+            self.project_path = Path(path)
+            self.project_dirty = False
+            self._set_project_title()
+        except Exception as exc:
+            QMessageBox.critical(self, "New project failed", str(exc))
+
+    def open_project(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open PERSIST project", "", "PERSIST project (*.per)")
+        if not path:
+            return
+        try:
+            ProjectManager.validate(path)
+            records = ProjectManager.list_measurements(path)
+            self.clear()
+            self.project_path = Path(path)
+            for record in records:
+                plot = self.graph.plot(record["x"], record["y"], pen=pg.mkPen(self._trace_palette()[len(self.graph_traces) % len(self._trace_palette())], width=2), name=record["label"])
+                self.graph_traces.append({"plot": plot, "x": record["x"], "y": record["y"], "label": record["label"], "color_index": len(self.graph_traces)})
+            project_settings = ProjectManager.load_settings(path)
+            if project_settings:
+                self._apply_project_settings(project_settings)
+            elif records:
+                self._apply_project_settings(records[-1]["settings"])
+            self.project_dirty = False
+            self._set_project_title()
+            self.redraw_graph()
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not open project", str(exc))
+
+    def save_project(self):
+        if not self.project_path:
+            self.save_project_as()
+            return
+        try:
+            # Completed traces are committed immediately when a run finishes.
+            ProjectManager.save_settings(self.project_path, self._project_settings())
+            self.project_dirty = False
+            self._set_project_title()
+        except Exception as exc:
+            QMessageBox.critical(self, "Save project failed", str(exc))
+
+    def save_project_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save PERSIST project", "", "PERSIST project (*.per)")
+        if not path:
+            return
+        if not path.lower().endswith(".per"):
+            path += ".per"
+        try:
+            ProjectManager.create(path)
+            self.project_path = Path(path)
+            ProjectManager.save_settings(self.project_path, self._project_settings())
+            for trace in self.graph_traces:
+                ProjectManager.add_measurement(self.project_path, trace["label"], self._project_settings(), trace["x"], trace["y"])
+            self.project_dirty = False
+            self._set_project_title()
+        except Exception as exc:
+            QMessageBox.critical(self, "Save project failed", str(exc))
+
     def closeEvent(self, event):
-        # Best-effort relay OFF command on application exit.
+        if self.project_dirty:
+            choice = QMessageBox.question(
+                self, "Unsaved project changes",
+                "Save the current project settings before closing?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                event.ignore()
+                return
+            if choice == QMessageBox.StandardButton.Save:
+                self.save_project()
+                if self.project_dirty:
+                    event.ignore()
+                    return
+        # Application preferences are per-user; relay state is deliberately never restored.
+        self.save_application_settings()
         self.disconnect_xray_relay()
         event.accept()
 
@@ -1044,13 +1236,13 @@ class MainWindow(QMainWindow):
         # Re-scale all retained traces together so a new measurement with a
         # different magnitude never leaves older traces in the wrong unit.
         for trace in self.graph_traces:
-            trace["plot"].setData(
-                trace["x"], [value * scale for value in trace["y"]]
-            )
+            tx, ty = self._graph_values(trace["x"], trace["y"], scale)
+            trace["plot"].setData(tx, ty)
 
         if self.x and self.active_trace is not None:
-            self.active_trace.setData(self.x, [value * scale for value in self.y])
-            if self.follow_live.isChecked():
+            gx, gy = self._graph_values(self.x, self.y, scale)
+            self.active_trace.setData(gx, gy)
+            if self.follow_live.isChecked() and not self.log_scale_enabled.isChecked():
                 cutoff = max(0.0, self.x[-1] - self.window.value())
                 self.graph.setXRange(
                     cutoff, max(self.window.value(), self.x[-1]), padding=0
@@ -1059,16 +1251,45 @@ class MainWindow(QMainWindow):
         if (self.average_x and self.average_y
                 and self.active_average_trace is not None):
             average_points = [
-                (x, value * scale)
-                for x, value in zip(self.average_x, self.average_y)
+                (x, value) for x, value in zip(self.average_x, self.average_y)
                 if isinstance(value, (int, float)) and value == value
             ]
-            self.active_average_trace.setData(
+            ax, ay = self._graph_values(
                 [point[0] for point in average_points],
-                [point[1] for point in average_points]
+                [point[1] for point in average_points], scale
             )
+            self.active_average_trace.setData(ax, ay)
 
         self.update_axis_labels(unit)
+
+    def _graph_values(self, x_values, y_values, scale=1.0):
+        """Prepare graph data, excluding non-positive values in log mode."""
+        if self.log_scale_enabled.isChecked():
+            pairs = [
+                (float(x), float(y) * scale)
+                for x, y in zip(x_values, y_values)
+                if isinstance(x, (int, float)) and isinstance(y, (int, float))
+                and x > 0 and y > 0
+            ]
+            if not pairs:
+                return [], []
+            return [p[0] for p in pairs], [p[1] for p in pairs]
+        return list(x_values), [value * scale for value in y_values]
+
+    def set_graph_log_scale(self, enabled):
+        """Switch both graph axes between linear and logarithmic scales."""
+        plot_item = self.graph.getPlotItem()
+        plot_item.setLogMode(x=enabled, y=enabled)
+        # The live-follow window is expressed in linear seconds; it is not
+        # meaningful in transformed log coordinates, so pause it in log mode.
+        self.follow_live.setEnabled(not enabled)
+        if enabled:
+            self.follow_live.setChecked(False)
+            self.box_zoom_button.setChecked(False)
+        self.redraw_graph()
+        plot_item.enableAutoRange()
+        plot_item.autoRange(padding=0.05)
+        self.update_axis_labels(self.current_power_unit)
 
     def set_box_zoom_enabled(self, enabled):
         """Enable drag-to-zoom rectangle selection in the graph."""
@@ -1096,8 +1317,13 @@ class MainWindow(QMainWindow):
         point = view_box.mapSceneToView(scene_position)
         self.cursor_v_line.setPos(point.x())
         self.cursor_h_line.setPos(point.y())
+        if self.log_scale_enabled.isChecked():
+            time_value = 10 ** point.x()
+            power_value = 10 ** point.y()
+        else:
+            time_value, power_value = point.x(), point.y()
         self.cursor_readout.setText(
-            f"t: {point.x():.5g} s    P: {point.y():.5g} {self.current_power_unit}"
+            f"t: {time_value:.5g} s    P: {power_value:.5g} {self.current_power_unit}"
         )
 
     def prompt_for_sample_name(self):
@@ -1168,11 +1394,15 @@ class MainWindow(QMainWindow):
         }
         accent = theme_colors.get(self.theme, "#007acc")
         label_style = {"font-size": "12pt", "color": accent}
+        log_mode = getattr(self, "log_scale_enabled", None)
+        is_log = bool(log_mode and log_mode.isChecked())
         self.graph.setLabel(
-            "left", "Optical power", units=power_unit, **label_style
+            "left", "Optical power (log₁₀)" if is_log else "Optical power",
+            units=power_unit, **label_style
         )
         self.graph.setLabel(
-            "bottom", "Elapsed time", units="s", **label_style
+            "bottom", "Elapsed time (log₁₀)" if is_log else "Elapsed time",
+            units="s", **label_style
         )
 
     @Slot(list, list)
@@ -1233,6 +1463,15 @@ class MainWindow(QMainWindow):
                 })
             else:
                 self._remove_plot_item(self.active_trace)
+
+        if self.project_path and self.graph_traces:
+            latest = self.graph_traces[-1]
+            ProjectManager.add_measurement(
+                self.project_path, latest["label"], self._project_settings(),
+                latest["x"], latest["y"]
+            )
+            self.project_dirty = False
+            self._set_project_title()
 
         self.active_trace = None
         self.active_average_trace = None
