@@ -9,12 +9,11 @@ from datetime import datetime
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Slot, Signal, QSettings, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QComboBox,
     QDoubleSpinBox, QLineEdit, QFileDialog, QHBoxLayout, QVBoxLayout,
     QGridLayout, QGroupBox, QMessageBox, QTabWidget, QProgressBar,
-    QDialog, QSizePolicy, QTextEdit, QCheckBox, QInputDialog
+    QDialog, QSizePolicy, QTextEdit, QCheckBox, QInputDialog, QToolButton, QMenu
 )
 
 from data.csv_utils import make_unique_csv_path, prepare_csv_file, format_power
@@ -49,6 +48,15 @@ class ElapsedTimeAxis(pg.AxisItem):
             self.update()
         return changed
 
+    def set_display_unit_name(self, unit):
+        divisor = {"s": 1.0, "min": 60.0, "h": 3600.0}[unit]
+        changed = (divisor, unit) != (self.display_divisor, self.display_unit)
+        self.display_divisor, self.display_unit = divisor, unit
+        if changed:
+            self.picture = None
+            self.update()
+        return changed
+
     @staticmethod
     def _format_tick(value):
         if abs(value) < 0.01 and value != 0:
@@ -66,123 +74,6 @@ class ElapsedTimeAxis(pg.AxisItem):
                 for value in values]
 
 
-class RotationIndicator(QWidget):
-    """Top-down illustration of the sample holder's commanded orientation."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(138, 150)
-        self.setMaximumWidth(160)
-        self.setToolTip(
-            "Shows the last rotation command. The controller does not report "
-            "the mechanism's measured physical position."
-        )
-        self.position = "unknown"
-        self.angle = 90.0
-        self.start_angle = self.angle
-        self.target_angle = self.angle
-        self.target_position = "unknown"
-        self.move_started = 0.0
-        self.moving = False
-        self.timer = QTimer(self)
-        self.timer.setInterval(30)
-        self.timer.timeout.connect(self._animate)
-
-    def move_to(self, position):
-        self.position = f"Moving to {position}"
-        self.target_position = position
-        self.start_angle = self.angle
-        self.target_angle = 0.0 if position == "source" else 180.0
-        self.move_started = time.monotonic()
-        self.moving = True
-        self.timer.start()
-        self.update()
-
-    def set_commanded_position(self, position):
-        self.timer.stop()
-        self.angle = 0.0 if position == "source" else 180.0
-        self.target_angle = self.angle
-        self.position = position
-        self.moving = False
-        self.update()
-
-    def set_unknown(self):
-        self.timer.stop()
-        self.position = "unknown"
-        self.moving = False
-        self.angle = 90.0
-        self.update()
-
-    def _animate(self):
-        fraction = min(1.0, (time.monotonic() - self.move_started) / 0.8)
-        eased = fraction * fraction * (3.0 - 2.0 * fraction)
-        self.angle = self.start_angle + (self.target_angle - self.start_angle) * eased
-        if fraction >= 1.0:
-            self.timer.stop()
-            self.position = self.target_position
-        self.update()
-
-    def stop_motion(self):
-        if self.moving:
-            self.set_unknown()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.setPen(QColor("#d7e0e8"))
-        painter.drawText(4, 17, self.width() - 8, 15,
-                         Qt.AlignmentFlag.AlignCenter, "SAMPLE POSITION")
-
-        cx = self.width() / 2
-        cy = self.height() / 2 + 2
-        radius = min(23.0, (self.height() - 84.0) / 2)
-        source_y = cy - radius - 12
-        detector_y = cy + radius + 12
-
-        painter.setPen(QPen(QColor("#55c7a5"), 1.5))
-        painter.setBrush(QBrush(QColor("#173942")))
-        painter.drawRoundedRect(int(cx - 26), int(source_y - 4), 52, 8, 3, 3)
-        painter.setPen(QColor("#cbd5dc"))
-        painter.drawText(int(cx - 30), int(source_y - 17), 60, 12,
-                         Qt.AlignmentFlag.AlignCenter, "SOURCE")
-
-        painter.setPen(QPen(QColor("#8296a3"), 1.5))
-        painter.setBrush(QBrush(QColor("#343d45")))
-        painter.drawRoundedRect(int(cx - 29), int(detector_y - 4), 58, 8, 3, 3)
-        painter.setPen(QColor("#cbd5dc"))
-        painter.drawText(int(cx - 35), int(detector_y + 7), 70, 12,
-                         Qt.AlignmentFlag.AlignCenter, "DETECTOR")
-
-        painter.setPen(QPen(QColor("#52717b"), 1.5))
-        painter.setBrush(QBrush(QColor("#16434b")))
-        painter.drawEllipse(int(cx - radius), int(cy - radius),
-                            int(radius * 2), int(radius * 2))
-        painter.setPen(QPen(QColor("#83a0a8"), 1))
-        painter.setBrush(QBrush(QColor("#71919a")))
-        painter.drawEllipse(int(cx - 5), int(cy - 5), 10, 10)
-
-        radians = math.radians(self.angle - 90.0)
-        sample_x = cx + math.cos(radians) * (radius - 6)
-        sample_y = cy + math.sin(radians) * (radius - 6)
-        sample_color = QColor("#f2b36d" if self.position != "unknown" else "#9aa3ad")
-        painter.setPen(QPen(QColor("#fff0d6"), 1))
-        painter.setBrush(QBrush(sample_color))
-        painter.save()
-        painter.translate(sample_x, sample_y)
-        painter.rotate(self.angle)
-        painter.drawRoundedRect(-7, -4, 14, 8, 2, 2)
-        painter.restore()
-
-        painter.setPen(QColor("#9fb5bc"))
-        if self.position in ("source", "detector"):
-            label = f"{self.position.title()} command"
-        else:
-            label = "Moving…" if self.position.startswith("Moving") else "Position unknown"
-        painter.drawText(2, self.height() - 3, self.width() - 4, 13,
-                         Qt.AlignmentFlag.AlignCenter, label)
-
-
 class MainWindow(QMainWindow):
     console_log = Signal(str, str)
     GRAPH_UPDATE_INTERVAL_MS = 100
@@ -191,8 +82,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PERSIST")
-        self.resize(1180, 820)
-        self.setMinimumSize(1100, 760)
+        self.resize(1280, 820)
+        self.setMinimumSize(760, 520)
         self.app_settings = QSettings("PERSIST", "PERSIST")
         self.project_path = None
         self.project_dirty = False
@@ -240,15 +131,19 @@ class MainWindow(QMainWindow):
         brand.addWidget(title)
         header.addLayout(brand)
         header.addStretch()
-        self.status = QLabel("Idle — ready to connect")
-        self.status.setMinimumWidth(260)
-        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setup_button = QPushButton("Setup")
+        self.setup_button.clicked.connect(lambda: self.open_settings("Acquisition"))
+        header.addWidget(self.setup_button)
+        self.status = QLabel("Idle — ready to connect", self)
+        self.status.hide()
+        self.status.setMinimumWidth(0)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.status.setStyleSheet(
             "padding: 9px 12px; border-radius: 6px; "
             "background: #30343b; color: #e8eaed;"
         )
-        header.addWidget(self.status)
         root.addLayout(header)
+        self.statusBar().showMessage("Idle — ready to connect")
 
         # Main overview: live measurement/graph on the left, run controls on the right.
         overview = QHBoxLayout()
@@ -294,7 +189,6 @@ class MainWindow(QMainWindow):
         graph_toolbar = QHBoxLayout()
         graph_toolbar.setContentsMargins(0, 0, 0, 2)
         graph_toolbar.setSpacing(6)
-        graph_toolbar.addWidget(QLabel("Graph:"))
         self.fit_graph_button = QPushButton("Fit all")
         self.reset_graph_button = QPushButton("Reset view")
         self.zoom_out_button = QPushButton("−")
@@ -315,20 +209,31 @@ class MainWindow(QMainWindow):
             "Show exact time and power coordinates when hovering over the graph"
         )
         self.cursor_readout = QLabel("t: —    P: —")
-        self.cursor_readout.setMinimumWidth(150)
+        self.cursor_readout.setMinimumWidth(130)
+        self.cursor_readout.setVisible(False)
         self.log_scale_enabled = QCheckBox("Log X/Y")
         self.log_scale_enabled.setToolTip(
             "Use logarithmic scales on both axes. Only positive time and power values are shown."
         )
+        advanced_graph_button = QToolButton()
+        advanced_graph_button.setText("Graph options ▾")
+        advanced_graph_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        graph_options_menu = QMenu(advanced_graph_button)
+        for label, control in (("Box zoom", self.box_zoom_button),
+                               ("Cursor readout", self.cursor_enabled),
+                               ("Logarithmic X and Y", self.log_scale_enabled)):
+            action = graph_options_menu.addAction(label)
+            action.setCheckable(True)
+            action.toggled.connect(control.setChecked)
+            control.toggled.connect(action.setChecked)
+        advanced_graph_button.setMenu(graph_options_menu)
         graph_toolbar.addWidget(self.fit_graph_button)
         graph_toolbar.addWidget(self.reset_graph_button)
         graph_toolbar.addWidget(self.zoom_out_button)
         graph_toolbar.addWidget(self.zoom_in_button)
-        graph_toolbar.addWidget(self.box_zoom_button)
-        graph_toolbar.addWidget(self.cursor_enabled)
+        graph_toolbar.addWidget(advanced_graph_button)
         graph_toolbar.addWidget(self.cursor_readout)
-        graph_toolbar.addWidget(self.log_scale_enabled)
-        graph_toolbar.addStretch()
+        graph_toolbar.addStretch(1)
         graph_toolbar.addWidget(self.follow_live)
         graph_layout.addLayout(graph_toolbar)
 
@@ -371,6 +276,7 @@ class MainWindow(QMainWindow):
         self.follow_live.toggled.connect(self.on_follow_live_changed)
         self.box_zoom_button.toggled.connect(self.set_box_zoom_enabled)
         self.cursor_enabled.toggled.connect(self.set_graph_cursor_enabled)
+        self.cursor_enabled.toggled.connect(self.cursor_readout.setVisible)
         self.log_scale_enabled.toggled.connect(self.set_graph_log_scale)
         self.graph.scene().sigMouseMoved.connect(self.update_graph_cursor)
         left.addWidget(graph_box, 1)
@@ -385,14 +291,17 @@ class MainWindow(QMainWindow):
         self.cycle_progress = QProgressBar()
         self.cycle_progress.setRange(0, 100)
         self.cycle_progress.setValue(0)
-        self.cycle_progress.setFormat("%p%")
+        self.cycle_progress.setFormat("Waiting")
+        self._progress_phase = "idle"
+        self._progress_deadline = None
+        self.progress_timer = QTimer(self)
+        self.progress_timer.setInterval(100)
+        self.progress_timer.timeout.connect(self.update_progress_display)
         progress_row = QHBoxLayout()
         progress_column = QVBoxLayout()
         progress_column.addWidget(self.cycle_progress_label)
         progress_column.addWidget(self.cycle_progress)
         progress_row.addLayout(progress_column, 1)
-        self.rotation_indicator = RotationIndicator()
-        progress_row.addWidget(self.rotation_indicator, 0, Qt.AlignmentFlag.AlignCenter)
         run_layout.addWidget(QLabel("Acquisition"))
         run_layout.addWidget(self.run_mode_summary)
         run_layout.addSpacing(4)
@@ -413,7 +322,9 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.stop_button)
         run_layout.addWidget(self.clear_button)
         run_layout.addStretch()
-        run_box.setMaximumHeight(430)
+        run_box.setMinimumWidth(260)
+        run_box.setMaximumWidth(330)
+        run_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         side.addWidget(run_box, 0)
 
         hardware_box = QGroupBox("CONNECTED HARDWARE")
@@ -483,17 +394,15 @@ class MainWindow(QMainWindow):
         hardware_layout.addLayout(xray_connection_row)
 
         hardware_box.setMaximumHeight(390)
-        side.addWidget(hardware_box, 0)
         side.addStretch(1)
-        overview.addLayout(side, 1)
+        overview.addLayout(side, 0)
         root.addLayout(overview, 1)
 
         # Settings are kept out of the live overview.
         self.tabs = QTabWidget()
-        self.tabs.setMinimumHeight(270)
-        self.tabs.setMaximumHeight(320)
-        self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        root.addWidget(self.tabs, 0)
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.tabs.setMinimumHeight(0)
+        self.tabs.setMaximumHeight(16777215)
 
         acquisition_tab = QWidget()
         acquisition_grid = QGridLayout(acquisition_tab)
@@ -543,13 +452,18 @@ class MainWindow(QMainWindow):
         self.cycle_count.setDecimals(0)
         self.cycle_count.setRange(1, 10000)
         self.cycle_count.setValue(10)
+        self.cycle_count_label = QLabel("Number of cycles")
         self.average_step = QDoubleSpinBox()
         self.average_step.setMaximumWidth(420)
         self.average_step.setRange(0.1, 100)
         self.average_step.setValue(1.0)
         self.average_step.setSuffix(" ms")
+        self.average_step_label = QLabel("Average time step")
+        self.run_type_label = QLabel("Run type")
+        self.irradiation_duration_label = QLabel("Irradiation duration")
+        self.acquisition_mode_label = QLabel("Acquisition mode")
 
-        acquisition_grid.addWidget(QLabel("Acquisition mode"), 0, 0)
+        acquisition_grid.addWidget(self.acquisition_mode_label, 0, 0)
         acquisition_grid.addWidget(self.mode, 0, 1)
         acquisition_grid.addWidget(self.duration_label, 0, 2)
         acquisition_grid.addWidget(self.duration, 0, 3)
@@ -562,13 +476,13 @@ class MainWindow(QMainWindow):
         limit_input_layout.addWidget(self.limit_unit)
         limit_input.setMaximumWidth(520)
         acquisition_grid.addWidget(limit_input, 1, 3)
-        acquisition_grid.addWidget(QLabel("Irradiation duration"), 1, 0)
+        acquisition_grid.addWidget(self.irradiation_duration_label, 1, 0)
         acquisition_grid.addWidget(self.irradiation_duration, 1, 1)
-        acquisition_grid.addWidget(QLabel("Run type"), 2, 0)
+        acquisition_grid.addWidget(self.run_type_label, 2, 0)
         acquisition_grid.addWidget(self.batch_enabled, 2, 1)
-        acquisition_grid.addWidget(QLabel("Number of cycles"), 2, 2)
+        acquisition_grid.addWidget(self.cycle_count_label, 2, 2)
         acquisition_grid.addWidget(self.cycle_count, 2, 3)
-        acquisition_grid.addWidget(QLabel("Average time step"), 3, 0)
+        acquisition_grid.addWidget(self.average_step_label, 3, 0)
         acquisition_grid.addWidget(self.average_step, 3, 1)
         acquisition_grid.addWidget(self.limit_direction_label, 3, 2)
         acquisition_grid.addWidget(self.limit_direction, 3, 3)
@@ -597,6 +511,7 @@ class MainWindow(QMainWindow):
         acquisition_note.setWordWrap(True)
         acquisition_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
         acquisition_grid.addWidget(acquisition_note, 5, 0, 1, 4)
+        self.hardware_page = hardware_box
         self.tabs.addTab(acquisition_tab, "Acquisition")
         self.refresh_rotation_ports()
         self.refresh_xray_ports()
@@ -674,6 +589,20 @@ class MainWindow(QMainWindow):
         display_note.setStyleSheet("color: #9aa3ad; font-size: 10px;")
         display_grid.addWidget(display_note, 1, 0, 1, 3)
         self.tabs.addTab(display_tab, "Display")
+
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("PERSIST setup")
+        self.settings_dialog.setMinimumSize(620, 420)
+        self.settings_dialog.resize(820, 560)
+        settings_layout = QVBoxLayout(self.settings_dialog)
+        settings_layout.addWidget(self.tabs)
+        self._settings_pages = {
+            self.tabs.tabText(i): self.tabs.widget(i)
+            for i in range(self.tabs.count())
+        }
+        self.set_additional_hardware_enabled(
+            self.app_settings.value("hardware/additional_connections", False, type=bool)
+        )
 
         # Debug console is hosted in a separate, resizable pop-out window.
         self.debug_console_panel = QWidget()
@@ -753,6 +682,7 @@ class MainWindow(QMainWindow):
         self.update_mode()
         self.apply_theme(self.theme)
         self.load_application_settings()
+        self.update_mode()
         for widget, signal_name in (
             (self.mode, "currentTextChanged"),
             (self.duration, "valueChanged"),
@@ -802,6 +732,16 @@ class MainWindow(QMainWindow):
         if not enabled:
             self.debug_console_dialog.hide()
 
+    def set_additional_hardware_enabled(self, enabled):
+        """Show or hide hardware setup based on the saved preference."""
+        index = self.tabs.indexOf(self.hardware_page)
+        if enabled and index < 0:
+            self.tabs.insertTab(0, self.hardware_page, "Hardware")
+            self._settings_pages["Hardware"] = self.hardware_page
+        elif not enabled and index >= 0:
+            self.tabs.removeTab(index)
+            self._settings_pages.pop("Hardware", None)
+
     def open_debug_console(self):
         self.debug_console_dialog.show()
         self.debug_console_dialog.raise_()
@@ -826,6 +766,15 @@ class MainWindow(QMainWindow):
 
     def clear_console(self):
         self.console_output.clear()
+
+    def open_settings(self, page="Acquisition"):
+        """Open the setup dialog on the requested configuration page."""
+        index = self.tabs.indexOf(self._settings_pages.get(page))
+        if index >= 0:
+            self.tabs.setCurrentIndex(index)
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
 
     def send_console_command(self):
         command = self.console_command.text().strip()
@@ -855,11 +804,20 @@ class MainWindow(QMainWindow):
 
     def open_preferences(self):
         dialog = PreferencesDialog(
-            self.theme, self.debug_console_action.isVisible(), self
+            self.theme,
+            self.debug_console_action.isVisible(),
+            self.app_settings.value(
+                "hardware/additional_connections", False, type=bool
+            ),
+            self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply_theme(dialog.selected_theme())
             self.set_debug_console_enabled(dialog.debug_console_enabled())
+            enabled = dialog.additional_hardware_enabled()
+            self.set_additional_hardware_enabled(enabled)
+            self.app_settings.setValue("hardware/additional_connections", enabled)
+            self.app_settings.sync()
 
     def show_about(self):
         QMessageBox.about(
@@ -1085,6 +1043,10 @@ class MainWindow(QMainWindow):
         q.setValue("appearance/theme", self.theme)
         q.setValue("hardware/rotation_port", self.rotation_port.currentText())
         q.setValue("hardware/xray_port", self.xray_port.currentText())
+        q.setValue(
+            "hardware/additional_connections",
+            self.tabs.indexOf(self.hardware_page) >= 0,
+        )
         displayed_filename = self.filename.text().strip()
         active_path = self._last_active_filename_display
         if active_path and displayed_filename == active_path:
@@ -1208,15 +1170,16 @@ class MainWindow(QMainWindow):
         timed_mode = self.mode.currentText() == "Timed"
         limit_mode = self.mode.currentText() == "Limit"
         batch_mode = self.batch_enabled.currentText() == "Batch"
-        self.duration.setEnabled(timed_mode)
-        self.duration_label.setEnabled(timed_mode)
-        self.limit_label.setEnabled(limit_mode)
-        self.limit_direction_label.setEnabled(limit_mode)
-        self.limit_value.setEnabled(limit_mode)
-        self.limit_unit.setEnabled(limit_mode)
-        self.limit_direction.setEnabled(limit_mode)
-        self.cycle_count.setEnabled(batch_mode)
-        self.average_step.setEnabled(batch_mode and timed_mode)
+        self.duration.setVisible(timed_mode)
+        self.duration_label.setVisible(timed_mode)
+        self.limit_label.setVisible(limit_mode)
+        self.limit_direction_label.setVisible(limit_mode)
+        self.limit_value.parentWidget().setVisible(limit_mode)
+        self.limit_direction.setVisible(limit_mode)
+        self.cycle_count.setVisible(batch_mode)
+        self.cycle_count_label.setVisible(batch_mode)
+        self.average_step.setVisible(batch_mode and timed_mode)
+        self.average_step_label.setVisible(batch_mode and timed_mode)
         if batch_mode and not timed_mode:
             self.run_mode_summary.setText("Continuous batch (not supported)")
         else:
@@ -1277,7 +1240,7 @@ class MainWindow(QMainWindow):
                 self, "Output filename required",
                 "Please choose an output filename before starting."
             )
-            self.tabs.setCurrentWidget(self.tabs.widget(2))
+            self.open_settings("Data")
             return
 
         requested_path = Path(requested).expanduser()
@@ -1379,16 +1342,23 @@ class MainWindow(QMainWindow):
         self.worker.cycle_started.connect(self.on_cycle_started)
         self.worker.wavelength_options.connect(self.update_wavelength_options)
         self.worker.average_curve.connect(self.update_average_curve)
-        self.worker.status.connect(self.status.setText)
-        self.rotation_indicator.set_unknown()
+        self.worker.status.connect(self.update_run_status)
         self.worker.rotation_status.connect(self.on_rotation_status)
         self.worker.error.connect(
             lambda msg: QMessageBox.critical(self, "PERSIST — Hardware error", msg)
         )
-        self.worker.reason.connect(self.status.setText)
+        self.worker.reason.connect(self.show_run_reason)
         self.worker.finished.connect(self.done)
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.progress_timer.stop()
+        self._progress_phase = "connecting"
+        self._progress_deadline = None
+        self.cycle_progress.setRange(0, 100)
+        self.cycle_progress.setStyleSheet("")
+        self.cycle_progress.setValue(0)
+        self.cycle_progress.setFormat("Connecting…")
+        self.cycle_progress_label.setText("Preparing experiment")
         self.worker.start()
 
     @Slot(list, str)
@@ -1428,24 +1398,94 @@ class MainWindow(QMainWindow):
         if self.active_trace is not None:
             self.active_trace.setData([], [])
         self.cycle_progress_label.setText(
-            f"Cycle {cycle_number} of {total_cycles}"
+            f"Cycle {cycle_number} of {total_cycles} · Acquisition"
         )
-        self.cycle_progress.setValue(
-            int((cycle_number - 1) / max(total_cycles, 1) * 100)
+        self.cycle_progress.setStyleSheet("")
+        if self.mode.currentText() == "Timed":
+            self._progress_phase = "acquisition"
+            self.cycle_progress.setRange(0, 100)
+            self._progress_deadline = time.monotonic() + self.duration.value()
+            self.progress_timer.start()
+            self.update_progress_display()
+        else:
+            self.progress_timer.stop()
+            self._progress_phase = "acquisition_unbounded"
+            self.cycle_progress.setRange(0, 0)
+            self.cycle_progress.setFormat("Acquiring…")
+
+    @Slot(str)
+    def update_run_status(self, message):
+        """Reflect worker phase changes in the compact status and progress area."""
+        self.statusBar().showMessage(message)
+        cycle = re.search(r"Cycle\s+(\d+)\s*/\s*(\d+)", message, re.IGNORECASE)
+        if cycle:
+            self.current_cycle_number = int(cycle.group(1))
+            self.current_cycle_total = int(cycle.group(2))
+
+        if message.startswith("Irradiating"):
+            remaining_match = re.search(r"([\d.]+)\s*s remaining", message)
+            if not remaining_match:
+                return
+            remaining = max(0.0, float(remaining_match.group(1)))
+            duration = max(self.irradiation_duration.value(), 0.001)
+            self._progress_phase = "irradiation"
+            self._progress_deadline = time.monotonic() + remaining
+            self.progress_timer.start()
+            self.cycle_progress.setRange(0, 100)
+            self.cycle_progress.setStyleSheet(
+                "QProgressBar::chunk { background-color: #e0a13a; border-radius: 3px; }"
+            )
+            if self.current_cycle_total > 1:
+                self.cycle_progress_label.setText(
+                    f"Cycle {self.current_cycle_number} of "
+                    f"{self.current_cycle_total} · Irradiation"
+                )
+            else:
+                self.cycle_progress_label.setText("Irradiation")
+            self._set_phase_progress(remaining, duration)
+        elif "preparing irradiation" in message.lower():
+            self.progress_timer.stop()
+            self._progress_phase = "preparing_irradiation"
+            self.cycle_progress.setStyleSheet("")
+            self.cycle_progress.setRange(0, 0)
+            self.cycle_progress.setFormat("Preparing irradiation…")
+            if self.current_cycle_total > 1:
+                self.cycle_progress_label.setText(
+                    f"Cycle {self.current_cycle_number} of "
+                    f"{self.current_cycle_total} · Preparing"
+                )
+            else:
+                self.cycle_progress_label.setText("Preparing irradiation")
+        elif "acquiring" in message.lower():
+            self.cycle_progress.setStyleSheet("")
+            if self.current_cycle_total > 1:
+                self.cycle_progress_label.setText(
+                    f"Cycle {self.current_cycle_number} of "
+                    f"{self.current_cycle_total} · Acquisition"
+                )
+
+    def update_progress_display(self):
+        if self._progress_phase not in ("acquisition", "irradiation"):
+            return
+        remaining = max(0.0, self._progress_deadline - time.monotonic())
+        duration = (
+            self.duration.value() if self._progress_phase == "acquisition"
+            else self.irradiation_duration.value()
         )
+        self._set_phase_progress(remaining, max(duration, 0.001))
+
+    def _set_phase_progress(self, remaining, duration):
+        progress = max(0, min(100, round(100 * (duration - remaining) / duration)))
+        self.cycle_progress.setValue(progress)
+        self.cycle_progress.setFormat(f"%p% · {remaining:.1f} s remaining")
+
+    @Slot(str)
+    def show_run_reason(self, message):
+        self.statusBar().showMessage(message)
 
     @Slot(str)
     def on_rotation_status(self, message):
         self.arduino_status.setText(message)
-        normalized = message.lower()
-        if "moving to source position" in normalized:
-            self.rotation_indicator.move_to("source")
-        elif "moving to detector position" in normalized:
-            self.rotation_indicator.move_to("detector")
-        elif "detector position commanded" in normalized:
-            self.rotation_indicator.set_commanded_position("detector")
-        elif "disconnected" in normalized:
-            self.rotation_indicator.stop_motion()
 
     def _trace_palette(self):
         """Return a theme-appropriate palette with clearly separated hues."""
@@ -1616,6 +1656,7 @@ class MainWindow(QMainWindow):
         self.redraw_graph()
         plot_item.enableAutoRange()
         plot_item.autoRange(padding=0.05)
+        self.update_time_axis_unit()
         self.update_axis_labels(self.current_power_unit)
 
     def set_box_zoom_enabled(self, enabled):
@@ -1647,10 +1688,14 @@ class MainWindow(QMainWindow):
         if self.log_scale_enabled.isChecked():
             time_value = 10 ** point.x()
             power_value = 10 ** point.y()
+            time_value /= 3600.0
+            time_unit = "h"
         else:
             time_value, power_value = point.x(), point.y()
+            time_unit = "s"
         self.cursor_readout.setText(
-            f"t: {time_value:.5g} s    P: {power_value:.5g} {self.current_power_unit}"
+            f"t: {time_value:.5g} {time_unit}    "
+            f"P: {power_value:.5g} {self.current_power_unit}"
         )
 
     def prompt_for_sample_name(self):
@@ -1712,9 +1757,13 @@ class MainWindow(QMainWindow):
 
     def update_time_axis_unit(self, *_args):
         """Choose a human time unit from the currently visible X range."""
-        x_range = self.graph.getViewBox().viewRange()[0]
-        visible_span = abs(x_range[1] - x_range[0])
-        if self.time_axis.set_display_unit(visible_span):
+        if self.log_scale_enabled.isChecked():
+            changed = self.time_axis.set_display_unit_name("h")
+        else:
+            x_range = self.graph.getViewBox().viewRange()[0]
+            visible_span = abs(x_range[1] - x_range[0])
+            changed = self.time_axis.set_display_unit(visible_span)
+        if changed:
             self.update_axis_labels(self.current_power_unit)
 
     def update_axis_labels(self, power_unit):
@@ -1752,7 +1801,11 @@ class MainWindow(QMainWindow):
     def stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self.status.setText("Stopping…")
+            self.progress_timer.stop()
+            self._progress_phase = "stopping"
+            self.cycle_progress.setRange(0, 100)
+            self.cycle_progress.setFormat("Stopping…")
+            self.statusBar().showMessage("Stopping…")
 
     @Slot(list)
     def on_samples(self, samples):
@@ -1779,6 +1832,9 @@ class MainWindow(QMainWindow):
     @Slot()
     def done(self):
         self.graph_update_timer.stop()
+        self.progress_timer.stop()
+        self._progress_phase = "finished"
+        self._progress_deadline = None
         # Freeze only the result appropriate to this run: a single trace for a
         # single measurement, or the batch mean for a batch acquisition.
         if self.active_batch_run:
@@ -1820,7 +1876,10 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self.cycle_progress.setStyleSheet("")
+        self.cycle_progress.setRange(0, 100)
         self.cycle_progress.setValue(100)
+        self.cycle_progress.setFormat("Finished")
         if self.current_cycle_total > 1:
             self.cycle_progress_label.setText(
                 f"{self.current_cycle_number} of {self.current_cycle_total} cycles finished"
