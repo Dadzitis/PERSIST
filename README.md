@@ -36,6 +36,27 @@ pip install -r requirements.txt
 
 The software is organized into separate modules for the user interface, hardware communication and data handling.
 
+## Application Interface
+
+The main window is centered on the live measurement graph, with the current
+reading, cycle statistics and experiment controls alongside it. Use **Setup**
+to open the configuration window, where acquisition, sensor, data output and
+display options are grouped into tabs. Controls that do not apply to the
+selected acquisition mode are hidden. For example, cycle count is shown for a
+batch run, while the power threshold and stop direction are shown for Limit
+mode.
+
+During a timed acquisition, the experiment progress bar shows the completion
+percentage and estimated time remaining. During irradiation, it switches to an
+amber color and reports irradiation progress and remaining time. Select the
+graph's logarithmic X/Y option under **Graph options** to use logarithmic axes;
+the elapsed-time axis is labeled in hours in this mode.
+
+The Hardware tab in Setup is hidden by default. To show it, open **Settings →
+Preferences** and select **Enable additional hardware connections**. This tab
+contains the serial-port selectors and connection controls for the additional
+hardware.
+
 ```text
 PERSIST/
 │
